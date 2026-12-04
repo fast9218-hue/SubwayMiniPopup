@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">지하철 미니 전광판</string>
+    <string name="channel_name">지하철 위치 추적</string>
+</resources>
