@@ -25,10 +25,14 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: |
+          if [ -f "SubwayMiniPopup/settings.gradle.kts" ]; then
+            cd SubwayMiniPopup
+          fi
+          gradle assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: SubwayMiniPopup-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: "**/app/build/outputs/apk/debug/app-debug.apk"
