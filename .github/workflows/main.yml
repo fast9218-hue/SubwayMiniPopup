@@ -26,9 +26,7 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          if [ -f "SubwayMiniPopup/settings.gradle.kts" ]; then
-            cd SubwayMiniPopup
-          fi
+          cd SubwayMiniPopup_Android0000/SubwayMiniPopup
           gradle assembleDebug
 
       - name: Upload APK artifact
