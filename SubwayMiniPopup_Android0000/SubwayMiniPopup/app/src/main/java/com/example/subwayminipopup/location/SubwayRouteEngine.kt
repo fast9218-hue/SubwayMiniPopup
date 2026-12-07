@@ -8,6 +8,8 @@ import com.example.subwayminipopup.data.SubwayRouteState
 
 class SubwayRouteEngine(private val repository: StationRepository) {
 
+    private val pathFinder = SubwayPathFinder(repository)
+
     var lockedLine: String? = null
         private set
 
@@ -60,12 +62,36 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         lastLocation = location
         lastFixTimeMs = System.currentTimeMillis()
 
-        val nearestList = repository.findNearestStations(
+        val allCandidates = repository.findNearestStations(
             lat = location.latitude,
             lng = location.longitude,
-            lineFilter = lockedLine,
-            limit = 6
+            lineFilter = null,
+            limit = 10
         )
+        val nearestList = if (lockedLine != null) {
+            val lockedCandidates = repository.findNearestStations(
+                lat = location.latitude,
+                lng = location.longitude,
+                lineFilter = lockedLine,
+                limit = 4
+            )
+            val bestLockedDist = lockedCandidates.firstOrNull()?.second ?: Double.MAX_VALUE
+            val bestAny = allCandidates.firstOrNull()
+            if (bestLockedDist > 900.0 && bestAny != null && bestAny.second <= ARRIVAL_RADIUS_M &&
+                bestAny.first.line != lockedLine && bestAny.first.shortLine != lockedLine
+            ) {
+                lockedLine = null
+                activeLine = bestAny.first.line
+                prevConfirmedStation = null
+                travelDirectionSign = 0
+                allCandidates
+            } else {
+                lockedCandidates
+            }
+        } else {
+            allCandidates
+        }
+
         if (nearestList.isEmpty()) {
             return SubwayRouteState(statusMessage = "역 데이터를 불러오지 못했습니다.")
         }
@@ -125,35 +151,67 @@ class SubwayRouteEngine(private val repository: StationRepository) {
             else -> "방면 탐색 중 (⇄로 전환)"
         }
 
-        // 구간 진행률 계산 (현재역 -> 다음역 거리 비율)
         val progress = calculateProgress(location, current, nextStation)
-
-        // 환승 가능 노선
         val transfers = repository.getTransferLines(current.name, current.shortLine)
 
-        // 목적지(하차역) 알림 판정
-        val destClean = destinationStationName?.let { StationRepository.cleanName(it) }
+        // 목적지 및 환승 경로 계산
+        val destName = destinationStationName
+        val guidance = if (!destName.isNullOrBlank()) pathFinder.findGuidance(current, destName) else null
+        val destClean = destName?.let { StationRepository.cleanName(it) }
+        val curClean = StationRepository.cleanName(current.name)
+        val nextClean = nextStation?.let { StationRepository.cleanName(it.name) }
+
+        val transferStationClean = guidance?.nextTransferStation
+        val transferTargetLine = guidance?.nextTransferToLine
+        val transferBound = guidance?.nextTransferBound
+        val fastDoor = if (transferStationClean != null && transferTargetLine != null) {
+            FastTransferGuide.getFastDoor(transferStationClean, current.shortLine, travelDirectionSign, transferTargetLine)
+        } else null
+
         val alertLevel = when {
             destClean.isNullOrBlank() -> DestinationAlertLevel.NONE
-            StationRepository.cleanName(current.name) == destClean && distanceM <= ARRIVAL_RADIUS_M ->
+            curClean == destClean && distanceM <= ARRIVAL_RADIUS_M ->
                 DestinationAlertLevel.ARRIVED
-            nextStation != null && StationRepository.cleanName(nextStation.name) == destClean ->
+            nextClean != null && nextClean == destClean ->
                 DestinationAlertLevel.ONE_STOP_BEFORE
+            transferStationClean != null && curClean == transferStationClean && distanceM <= ARRIVAL_RADIUS_M ->
+                DestinationAlertLevel.ARRIVED_TRANSFER
+            transferStationClean != null && nextClean != null && nextClean == transferStationClean ->
+                DestinationAlertLevel.ONE_STOP_BEFORE_TRANSFER
             else -> DestinationAlertLevel.NONE
         }
 
         val inTransit = distanceM > ARRIVAL_RADIUS_M
-        val transferSuffix = if (transfers.isNotEmpty()) " · 환승 ${transfers.joinToString(",")}" else ""
+        val stopsLabel = guidance?.remainingStops?.let { "${it}역 남음" }
+        val boundText = if (!transferBound.isNullOrBlank()) " $transferBound" else ""
+        val doorText = if (!fastDoor.isNullOrBlank()) " · 🚪${fastDoor}칸" else ""
+
+        val transferHint = if (transferStationClean != null && transferTargetLine != null) {
+            "환승: ${transferStationClean}(${transferTargetLine}$boundText)$doorText"
+        } else if (transfers.isNotEmpty()) {
+            "환승 ${transfers.joinToString(",")}"
+        } else null
+
         val statusMsg = when (alertLevel) {
-            DestinationAlertLevel.ARRIVED -> "🎯 목적지 ${current.name}역 도착! 하차하세요"
-            DestinationAlertLevel.ONE_STOP_BEFORE -> "🔔 다음 역이 목적지(${nextStation?.name})입니다!"
-            DestinationAlertLevel.NONE -> when {
-                nextStation != null && inTransit ->
-                    "${current.name} → ${nextStation.name} (${progress}%)$transferSuffix"
-                nextStation != null ->
-                    "${current.name}역 정차/통과 · 다음 ${nextStation.name}$transferSuffix"
-                else ->
-                    "현재 ${current.name}역 부근 (${distanceM}m)$transferSuffix"
+            DestinationAlertLevel.ARRIVED ->
+                "🎯 목적지 ${current.name}역 도착! 하차하세요"
+            DestinationAlertLevel.ONE_STOP_BEFORE ->
+                "🔔 다음 역이 목적지 ${nextStation?.name}역입니다!"
+            DestinationAlertLevel.ARRIVED_TRANSFER ->
+                "🔄 ${current.name} 도착! ${transferTargetLine ?: ""}$boundText 환승$doorText"
+            DestinationAlertLevel.ONE_STOP_BEFORE_TRANSFER ->
+                "🔔 다음 역 ${nextStation?.name} 환승! ${transferTargetLine ?: ""}$boundText$doorText"
+            DestinationAlertLevel.NONE -> {
+                val parts = buildList {
+                    if (stopsLabel != null) add("🎯 $stopsLabel")
+                    if (transferHint != null) add(transferHint)
+                    if (isEmpty()) {
+                        if (nextStation != null && inTransit) add("${current.name} → ${nextStation.name} (${progress}%)")
+                        else if (nextStation != null) add("${current.name}역 · 다음 ${nextStation.name}")
+                        else add("현재 ${current.name}역 (${distanceM}m)")
+                    }
+                }
+                parts.joinToString(" · ")
             }
         }
 
@@ -169,6 +227,11 @@ class SubwayRouteEngine(private val repository: StationRepository) {
             progressPercent = progress,
             transferLines = transfers,
             alertLevel = alertLevel,
+            nextTransferStationName = transferStationClean,
+            nextTransferTargetLine = transferTargetLine,
+            nextTransferBound = transferBound,
+            fastTransferDoor = fastDoor,
+            remainingStopsToGoal = guidance?.remainingStops,
             isInTransit = inTransit,
             isSignalWeak = false,
             isPreviewMode = false,
@@ -271,11 +334,19 @@ class SubwayRouteEngine(private val repository: StationRepository) {
                 lastConfirmedStation = newStation
                 activeLine = newStation.line
             }
-        } else if (lockedLine == null) {
-            prevConfirmedStation = null
+        } else if (lockedLine == null || lockedLine == newStation.shortLine) {
+            val equivalentPrev = repository.getStationsByLine(newStation.line)
+                .firstOrNull { StationRepository.cleanName(it.name) == StationRepository.cleanName(prev.name) }
+
+            if (equivalentPrev != null && equivalentPrev.seq != newStation.seq) {
+                travelDirectionSign = if (newStation.seq > equivalentPrev.seq) 1 else -1
+                prevConfirmedStation = equivalentPrev
+            } else {
+                prevConfirmedStation = null
+                travelDirectionSign = 0
+            }
             lastConfirmedStation = newStation
             activeLine = newStation.line
-            travelDirectionSign = 0
         }
     }
 

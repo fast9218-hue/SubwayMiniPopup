@@ -112,7 +112,12 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         override fun onLocationResult(result: LocationResult) {
             if (isSimulating) return
             val loc = result.lastLocation ?: return
+            val wasLocked = routeEngine.lockedLine != null
             currentState = routeEngine.onLocationUpdate(loc)
+            if (wasLocked && routeEngine.lockedLine == null) {
+                getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+                    .edit().putString("selected_line", "AUTO").apply()
+            }
             handleDestinationAlert(currentState)
             updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
             updateNotification(currentState)
@@ -271,14 +276,23 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         val ttsEnabled = prefs.getBoolean("alert_tts", false)
 
         if (vibrateEnabled) {
-            triggerVibration(state.alertLevel == DestinationAlertLevel.ARRIVED)
+            val isDouble = state.alertLevel == DestinationAlertLevel.ARRIVED ||
+                state.alertLevel == DestinationAlertLevel.ARRIVED_TRANSFER
+            triggerVibration(isDouble)
         }
         if (ttsEnabled && isTtsReady) {
+            val targetLine = state.nextTransferTargetLine ?: ""
+            val bound = state.nextTransferBound?.let { " $it" } ?: ""
+            val doorSpeech = state.fastTransferDoor?.let { " 빠른 환승은 ${it}번 문입니다." } ?: ""
             val speech = when (state.alertLevel) {
+                DestinationAlertLevel.ONE_STOP_BEFORE_TRANSFER ->
+                    "다음 역은 환승역인 ${state.nextStation?.name ?: ""}역입니다. ${targetLine}${bound} 환승을 준비하세요.${doorSpeech}"
+                DestinationAlertLevel.ARRIVED_TRANSFER ->
+                    "이번 역은 환승역인 ${curName}역입니다. ${targetLine}${bound}으로 갈아타세요."
                 DestinationAlertLevel.ONE_STOP_BEFORE ->
                     "다음 역은 목적지인 ${state.nextStation?.name ?: ""}역입니다. 내리실 준비를 하세요."
                 DestinationAlertLevel.ARRIVED ->
-                    "이번 역은 목적지인 ${curName}역입니다."
+                    "이번 역은 목적지인 ${curName}역입니다. 하차하세요."
                 else -> ""
             }
             if (speech.isNotEmpty()) {
@@ -491,11 +505,14 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         progressBar.progress = if (state.isPreviewMode) 100 else state.progressPercent
 
         // 목적지 알림 시 텍스트 강조
+        progressBar.progressTintList = android.content.res.ColorStateList.valueOf(lineColor)
         tvStatus.setTextColor(
             when (state.alertLevel) {
                 DestinationAlertLevel.ARRIVED -> Color.parseColor("#4ADE80")
-                DestinationAlertLevel.ONE_STOP_BEFORE -> Color.parseColor("#FBBF24")
-                DestinationAlertLevel.NONE -> if (state.isPreviewMode) Color.parseColor("#93C5FD") else Color.parseColor("#9CA3AF")
+                DestinationAlertLevel.ARRIVED_TRANSFER -> Color.parseColor("#38BDF8")
+                DestinationAlertLevel.ONE_STOP_BEFORE,
+                DestinationAlertLevel.ONE_STOP_BEFORE_TRANSFER -> Color.parseColor("#FBBF24")
+                DestinationAlertLevel.NONE -> if (state.isPreviewMode) Color.parseColor("#93C5FD") else Color.parseColor("#94A3B8")
             }
         )
     }

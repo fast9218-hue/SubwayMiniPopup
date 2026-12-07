@@ -13,6 +13,8 @@ data class Station(
 
 enum class DestinationAlertLevel {
     NONE,
+    ONE_STOP_BEFORE_TRANSFER,
+    ARRIVED_TRANSFER,
     ONE_STOP_BEFORE,
     ARRIVED
 }
@@ -29,6 +31,11 @@ data class SubwayRouteState(
     val progressPercent: Int = 0,
     val transferLines: List<String> = emptyList(),
     val alertLevel: DestinationAlertLevel = DestinationAlertLevel.NONE,
+    val nextTransferStationName: String? = null,
+    val nextTransferTargetLine: String? = null,
+    val nextTransferBound: String? = null,
+    val fastTransferDoor: String? = null,
+    val remainingStopsToGoal: Int? = null,
     val isInTransit: Boolean = false,
     val isSignalWeak: Boolean = false,
     val isPreviewMode: Boolean = false,
