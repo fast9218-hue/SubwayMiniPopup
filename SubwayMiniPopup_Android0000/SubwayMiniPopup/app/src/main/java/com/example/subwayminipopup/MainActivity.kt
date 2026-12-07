@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -27,12 +28,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.receiver.BoardingTransitionReceiver
 import com.example.subwayminipopup.service.SubwayOverlayService
 import com.google.android.gms.location.ActivityRecognition
 import com.google.android.gms.location.ActivityTransition
 import com.google.android.gms.location.ActivityTransitionRequest
 import com.google.android.gms.location.DetectedActivity
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,11 +54,21 @@ class MainActivity : ComponentActivity() {
 fun SubwayHomeScreen() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("subway_prefs", Context.MODE_PRIVATE) }
+    val repository = remember { StationRepository(context) }
 
     var hasLocationPerm by remember { mutableStateOf(checkLocationPermission(context)) }
     var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var autoLaunchEnabled by remember { mutableStateOf(prefs.getBoolean("auto_launch_enabled", true)) }
     var selectedLine by remember { mutableStateOf(prefs.getString("selected_line", "AUTO") ?: "AUTO") }
+
+    var destinationName by remember { mutableStateOf(prefs.getString("destination_station", "") ?: "") }
+    var destQuery by remember { mutableStateOf("") }
+    var vibrateAlert by remember { mutableStateOf(prefs.getBoolean("alert_vibrate", true)) }
+    var ttsAlert by remember { mutableStateOf(prefs.getBoolean("alert_tts", false)) }
+
+    var popupAlpha by remember { mutableStateOf(prefs.getInt("popup_alpha", 92).toFloat()) }
+    var popupScale by remember { mutableStateOf(prefs.getFloat("popup_scale", 1.0f)) }
+
     var statusText by remember { mutableStateOf("권한을 허용한 뒤 미니 팝업을 실행해보세요.") }
 
     val lineOptions = remember {
@@ -70,8 +83,14 @@ fun SubwayHomeScreen() {
             "7호선" to "7호선",
             "8호선" to "8호선",
             "9호선" to "9호선",
-            "인천1호선" to "인천1호선"
+            "인천1호선" to "인천1호선",
+            "인천2호선" to "인천2호선"
         )
+    }
+
+    val searchResults = remember(destQuery, selectedLine) {
+        if (destQuery.isBlank()) emptyList()
+        else repository.searchStations(destQuery, selectedLine).take(6)
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -95,7 +114,7 @@ fun SubwayHomeScreen() {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
             text = "지하철 미니 전광판",
@@ -103,18 +122,16 @@ fun SubwayHomeScreen() {
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "1~9호선 및 인천1호선 지원 · 환승역 등에서 호선이 헷갈릴 때는 아래나 팝업 상단 뱃지를 눌러 직접 호선을 고정할 수 있습니다.",
-            style = MaterialTheme.typography.bodyMedium,
+            text = "1~9호선 · 인천1·2호선 지원 · 역 좌우 스와이프 미리보기 · 하차역 진동/음성 알림",
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        // 1. 권한 상태 카드
+        // 1. 필수 권한
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("1. 필수 권한 설정", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text("• 위치 권한: ${if (hasLocationPerm) "허용됨 ✅" else "필요함 ⚠️"}")
-                Text("• 다른 앱 위에 표시: ${if (hasOverlayPerm) "허용됨 ✅" else "필요함 ⚠️"}")
-
+                Text("• 위치 권한: ${if (hasLocationPerm) "허용됨 ✅" else "필요함 ⚠️"}  |  팝업 권한: ${if (hasOverlayPerm) "허용됨 ✅" else "필요함 ⚠️"}")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         val perms = buildList {
@@ -131,7 +148,6 @@ fun SubwayHomeScreen() {
                     }) {
                         Text("위치·알림 권한 요청")
                     }
-
                     OutlinedButton(onClick = {
                         val intent = Intent(
                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -145,15 +161,10 @@ fun SubwayHomeScreen() {
             }
         }
 
-        // 2. 호선 선택 카드
+        // 2. 탑승 호선 선택
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("2. 탑승 호선 선택 (자동 또는 직접 지정)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = "환승역에서 다른 호선으로 잘못 잡힐 때 원하는 호선을 누르면 해당 노선으로 고정됩니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("2. 탑승 호선 선택", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(lineOptions) { (key, label) ->
                         FilterChip(
@@ -175,44 +186,162 @@ fun SubwayHomeScreen() {
             }
         }
 
-        // 3. 자동 감지 스위치
+        // 3. 하차역(목적지) 알림 설정
         Card(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("3. 탑승 시 자동 팝업", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "차량/지하철 탑승이 감지되면 미니 전광판을 자동으로 띄웁니다.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = autoLaunchEnabled,
-                    onCheckedChange = { enabled ->
-                        autoLaunchEnabled = enabled
-                        prefs.edit().putBoolean("auto_launch_enabled", enabled).apply()
-                        if (enabled && hasLocationPerm) {
-                            registerActivityTransition(context)
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("3. 내릴 역(하차) 알림", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    if (destinationName.isNotEmpty()) {
+                        TextButton(onClick = {
+                            destinationName = ""
+                            prefs.edit().remove("destination_station").apply()
+                            context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                                action = SubwayOverlayService.ACTION_SET_DESTINATION
+                                putExtra(SubwayOverlayService.EXTRA_DESTINATION, "")
+                            })
+                        }) {
+                            Text("해제")
                         }
                     }
+                }
+
+                if (destinationName.isNotEmpty()) {
+                    Text(
+                        text = "설정된 하차역: 🎯 ${destinationName}역 (1정거장 전부터 알림)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                OutlinedTextField(
+                    value = destQuery,
+                    onValueChange = { destQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("내릴 역 이름 검색 (예: 금정, 강남, 여의도)") }
                 )
+
+                searchResults.forEach { st ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                destinationName = st.name
+                                destQuery = ""
+                                prefs.edit().putString("destination_station", st.name).apply()
+                                context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                                    action = SubwayOverlayService.ACTION_SET_DESTINATION
+                                    putExtra(SubwayOverlayService.EXTRA_DESTINATION, st.name)
+                                })
+                                statusText = "하차역 알림을 '${st.name}역'으로 설정했습니다."
+                            }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(st.name, fontWeight = FontWeight.Medium)
+                        Text(st.shortLine, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("도착/1정거장 전 진동 알림", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = vibrateAlert,
+                        onCheckedChange = {
+                            vibrateAlert = it
+                            prefs.edit().putBoolean("alert_vibrate", it).apply()
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("한국어 음성 안내 (TTS)", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = ttsAlert,
+                        onCheckedChange = {
+                            ttsAlert = it
+                            prefs.edit().putBoolean("alert_tts", it).apply()
+                        }
+                    )
+                }
             }
         }
 
-        // 4. 실행 및 테스트 버튼
+        // 4. 팝업 스타일 & 자동 실행
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("4. 팝업 디자인 및 자동 실행", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                Text("투명도: ${popupAlpha.roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = popupAlpha,
+                    onValueChange = {
+                        popupAlpha = it
+                        prefs.edit().putInt("popup_alpha", it.roundToInt()).apply()
+                        context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                            action = SubwayOverlayService.ACTION_SET_STYLE
+                        })
+                    },
+                    valueRange = 55f..100f
+                )
+
+                Text("글자 크기: ${String.format("%.0f%%", popupScale * 100)}", style = MaterialTheme.typography.bodySmall)
+                Slider(
+                    value = popupScale,
+                    onValueChange = {
+                        popupScale = it
+                        prefs.edit().putFloat("popup_scale", it).apply()
+                        context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                            action = SubwayOverlayService.ACTION_SET_STYLE
+                        })
+                    },
+                    valueRange = 0.85f..1.25f
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("지하철 탑승 감지 시 자동 팝업", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = autoLaunchEnabled,
+                        onCheckedChange = { enabled ->
+                            autoLaunchEnabled = enabled
+                            prefs.edit().putBoolean("auto_launch_enabled", enabled).apply()
+                            if (enabled && hasLocationPerm) {
+                                registerActivityTransition(context)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // 5. 실행 및 제어
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("4. 미니 팝업 제어", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("5. 미니 팝업 제어", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
                 Button(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
+                        if (!hasLocationPerm) {
+                            statusText = "먼저 '위치·알림 권한 요청'에서 위치 권한을 허용해주세요."
+                            return@Button
+                        }
                         if (!Settings.canDrawOverlays(context)) {
                             statusText = "먼저 '팝업 권한 설정'에서 다른 앱 위에 표시를 허용해주세요."
                             return@Button
@@ -230,20 +359,24 @@ fun SubwayHomeScreen() {
                 FilledTonalButton(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
+                        if (!hasLocationPerm) {
+                            statusText = "먼저 '위치·알림 권한 요청'에서 위치 권한을 허용해주세요."
+                            return@FilledTonalButton
+                        }
                         if (!Settings.canDrawOverlays(context)) {
                             statusText = "먼저 '팝업 권한 설정'에서 다른 앱 위에 표시를 허용해주세요."
                             return@FilledTonalButton
                         }
-                        val simLine = if (selectedLine == "AUTO") "9호선" else selectedLine
+                        val simLine = if (selectedLine == "AUTO") "1호선(경부)" else selectedLine
                         val intent = Intent(context, SubwayOverlayService::class.java).apply {
                             action = SubwayOverlayService.ACTION_START_SIMULATION
                             putExtra(SubwayOverlayService.EXTRA_LINE, simLine)
                         }
                         ContextCompat.startForegroundService(context, intent)
-                        statusText = "$simLine 모의 주행 테스트 중입니다. 팝업의 호선 뱃지를 눌러 호선 변경도 해보세요!"
+                        statusText = "$simLine 모의 주행 중! 역 이름을 좌우로 밀어 앞뒤 역을 확인해보세요."
                     }
                 ) {
-                    Text("모의 주행 테스트 (선택한 호선 시뮬레이션)")
+                    Text("모의 주행 테스트 (기능 체험)")
                 }
 
                 OutlinedButton(

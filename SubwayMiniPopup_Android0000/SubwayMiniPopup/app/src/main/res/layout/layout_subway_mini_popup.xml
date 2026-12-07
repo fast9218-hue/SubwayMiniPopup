@@ -4,14 +4,14 @@
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_overlay_pill"
-    android:elevation="10dp"
+    android:elevation="12dp"
     android:orientation="vertical"
-    android:paddingStart="14dp"
-    android:paddingTop="10dp"
-    android:paddingEnd="14dp"
-    android:paddingBottom="10dp">
+    android:paddingStart="13dp"
+    android:paddingTop="9dp"
+    android:paddingEnd="13dp"
+    android:paddingBottom="9dp">
 
-    <!-- 상단 바: 호선 뱃지(클릭 시 호선 선택 열림) + 방면 + 접기/닫기 -->
+    <!-- 상단 바: 호선 뱃지 + 방면 + 방면전환(⇄) + 접기 + 닫기 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -24,9 +24,9 @@
             android:layout_height="wrap_content"
             android:background="@drawable/bg_line_badge"
             android:paddingStart="8dp"
-            android:paddingTop="3dp"
+            android:paddingTop="2dp"
             android:paddingEnd="8dp"
-            android:paddingBottom="3dp"
+            android:paddingBottom="2dp"
             android:text="자동 ▾"
             android:textColor="#FFFFFF"
             android:textSize="11sp"
@@ -36,17 +36,27 @@
             android:id="@+id/tvDirection"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_marginStart="7dp"
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
             android:text="방향 탐색 중"
-            android:textColor="#B0B8C8"
+            android:textColor="#B8C1D1"
             android:textSize="11sp" />
 
         <TextView
-            android:id="@+id/btnCollapse"
+            android:id="@+id/btnReverse"
             android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:gravity="center"
+            android:text="⇄"
+            android:textColor="#9AA3B2"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnCollapse"
+            android:layout_width="22dp"
             android:layout_height="24dp"
             android:gravity="center"
             android:text="—"
@@ -56,9 +66,8 @@
 
         <TextView
             android:id="@+id/btnClose"
-            android:layout_width="24dp"
+            android:layout_width="22dp"
             android:layout_height="24dp"
-            android:layout_marginStart="2dp"
             android:gravity="center"
             android:text="✕"
             android:textColor="#9AA3B2"
@@ -66,7 +75,7 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- 호선 직접 선택 바 (뱃지를 눌렀을 때만 펼쳐짐) -->
+    <!-- 호선 직접 선택 바 (뱃지 클릭 시 펼침) -->
     <HorizontalScrollView
         android:id="@+id/linePickerScroll"
         android:layout_width="270dp"
@@ -82,7 +91,7 @@
             android:orientation="horizontal" />
     </HorizontalScrollView>
 
-    <!-- 메인 구간 표시: 이전역 -> 현재역 -> 다음역 -->
+    <!-- 메인 구간 표시: 이전역 ▸ 현재역 ▸ 다음역 (좌우 스와이프 가능) -->
     <LinearLayout
         android:id="@+id/routeContainer"
         android:layout_width="wrap_content"
@@ -115,12 +124,12 @@
             android:id="@+id/tvCurrentStation"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:maxWidth="112dp"
+            android:maxWidth="116dp"
             android:ellipsize="end"
             android:maxLines="1"
             android:text="탐색 중"
             android:textColor="#FFFFFF"
-            android:textSize="15sp"
+            android:textSize="15.5sp"
             android:textStyle="bold" />
 
         <TextView
@@ -145,13 +154,28 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- 하단 상태: 거리 / 이동 중 안내 -->
+    <!-- 역간 이동 프로그레스 바 -->
+    <ProgressBar
+        android:id="@+id/progressTransit"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="3dp"
+        android:layout_marginTop="5dp"
+        android:max="100"
+        android:progress="0"
+        android:progressBackgroundTint="#2D3442"
+        android:progressTint="#60A5FA" />
+
+    <!-- 하단 상태: 환승/거리/미리보기/하차 알림 -->
     <TextView
         android:id="@+id/tvStatusDetail"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="GPS 수신 중 (호선 뱃지를 누르면 직접 선택 가능)"
+        android:maxWidth="270dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="역 이름을 좌우로 밀어 앞뒤 역을 확인하세요"
         android:textColor="#9CA3AF"
         android:textSize="10.5sp" />
 

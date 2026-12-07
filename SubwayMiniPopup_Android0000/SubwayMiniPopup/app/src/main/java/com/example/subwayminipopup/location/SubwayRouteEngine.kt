@@ -1,23 +1,22 @@
 package com.example.subwayminipopup.location
 
 import android.location.Location
+import com.example.subwayminipopup.data.DestinationAlertLevel
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
 
-/**
- * GPS/네트워크 위치와 이동 방향(Bearing) + 직전 역 이력 + 사용자 지정 호선을 결합해
- * 현재 어느 역에서 어느 역으로 이동 중인지 추론합니다.
- */
 class SubwayRouteEngine(private val repository: StationRepository) {
 
     var lockedLine: String? = null
         private set
 
+    var destinationStationName: String? = null
+
     private var activeLine: String? = null
     private var lastConfirmedStation: Station? = null
     private var prevConfirmedStation: Station? = null
-    private var travelDirectionSign: Int = 0 // +1: 정방향(seq 증가), -1: 역방향(seq 감소), 0: 미확정
+    private var travelDirectionSign: Int = 0
     private var lastFixTimeMs: Long = 0L
     private var lastLocation: Location? = null
 
@@ -44,6 +43,16 @@ class SubwayRouteEngine(private val repository: StationRepository) {
             prevConfirmedStation = null
             travelDirectionSign = 0
         }
+        return lastLocation?.let { onLocationUpdate(it) }
+    }
+
+    fun reverseDirection(): SubwayRouteState? {
+        travelDirectionSign = when (travelDirectionSign) {
+            1 -> -1
+            -1 -> 1
+            else -> 1
+        }
+        prevConfirmedStation = null
         return lastLocation?.let { onLocationUpdate(it) }
     }
 
@@ -113,17 +122,39 @@ class SubwayRouteEngine(private val repository: StationRepository) {
             isLoopLine && travelDirectionSign == -1 -> "내선순환"
             travelDirectionSign == 1 -> lineStations.lastOrNull()?.name?.let { "$it 방면" } ?: "하행"
             travelDirectionSign == -1 -> lineStations.firstOrNull()?.name?.let { "$it 방면" } ?: "상행"
-            else -> "방향 탐색 중 (뱃지 탭해 호선 변경 가능)"
+            else -> "방면 탐색 중 (⇄로 전환)"
+        }
+
+        // 구간 진행률 계산 (현재역 -> 다음역 거리 비율)
+        val progress = calculateProgress(location, current, nextStation)
+
+        // 환승 가능 노선
+        val transfers = repository.getTransferLines(current.name, current.shortLine)
+
+        // 목적지(하차역) 알림 판정
+        val destClean = destinationStationName?.let { StationRepository.cleanName(it) }
+        val alertLevel = when {
+            destClean.isNullOrBlank() -> DestinationAlertLevel.NONE
+            StationRepository.cleanName(current.name) == destClean && distanceM <= ARRIVAL_RADIUS_M ->
+                DestinationAlertLevel.ARRIVED
+            nextStation != null && StationRepository.cleanName(nextStation.name) == destClean ->
+                DestinationAlertLevel.ONE_STOP_BEFORE
+            else -> DestinationAlertLevel.NONE
         }
 
         val inTransit = distanceM > ARRIVAL_RADIUS_M
-        val statusMsg = when {
-            nextStation != null && inTransit ->
-                "${current.name} → ${nextStation.name} 이동 중 (약 ${distanceM}m)"
-            nextStation != null ->
-                "현재 ${current.name}역 부근 · 다음 역 ${nextStation.name}"
-            else ->
-                "현재 ${current.name}역 부근 (${distanceM}m)"
+        val transferSuffix = if (transfers.isNotEmpty()) " · 환승 ${transfers.joinToString(",")}" else ""
+        val statusMsg = when (alertLevel) {
+            DestinationAlertLevel.ARRIVED -> "🎯 목적지 ${current.name}역 도착! 하차하세요"
+            DestinationAlertLevel.ONE_STOP_BEFORE -> "🔔 다음 역이 목적지(${nextStation?.name})입니다!"
+            DestinationAlertLevel.NONE -> when {
+                nextStation != null && inTransit ->
+                    "${current.name} → ${nextStation.name} (${progress}%)$transferSuffix"
+                nextStation != null ->
+                    "${current.name}역 정차/통과 · 다음 ${nextStation.name}$transferSuffix"
+                else ->
+                    "현재 ${current.name}역 부근 (${distanceM}m)$transferSuffix"
+            }
         }
 
         return SubwayRouteState(
@@ -135,9 +166,64 @@ class SubwayRouteEngine(private val repository: StationRepository) {
             nextStation = nextStation,
             directionLabel = terminalName,
             distanceMeters = distanceM,
+            progressPercent = progress,
+            transferLines = transfers,
+            alertLevel = alertLevel,
             isInTransit = inTransit,
             isSignalWeak = false,
+            isPreviewMode = false,
             statusMessage = statusMsg
+        )
+    }
+
+    private fun calculateProgress(location: Location, current: Station, next: Station?): Int {
+        if (next == null) return 0
+        val totalDist = StationRepository.haversineMeters(current.lat, current.lng, next.lat, next.lng)
+        if (totalDist < 50.0) return 0
+        val distFromCur = StationRepository.haversineMeters(current.lat, current.lng, location.latitude, location.longitude)
+        return ((distFromCur / totalDist) * 100.0).toInt().coerceIn(5, 98)
+    }
+
+    fun getPreviewState(baseState: SubwayRouteState, offset: Int): SubwayRouteState {
+        if (offset == 0) return baseState
+        val cur = baseState.currentStation ?: return baseState
+        val lineStations = repository.getStationsByLine(cur.line)
+        if (lineStations.isEmpty()) return baseState
+
+        val curIdx = lineStations.indexOfFirst { it.id == cur.id }
+        if (curIdx == -1) return baseState
+
+        val dir = if (travelDirectionSign != 0) travelDirectionSign else 1
+        val isLoop = cur.line == "2호선"
+        val size = lineStations.size
+
+        fun stationAt(index: Int): Station? {
+            return if (isLoop) {
+                lineStations[((index % size) + size) % size]
+            } else if (index in 0 until size) {
+                lineStations[index]
+            } else {
+                null
+            }
+        }
+
+        val targetIdx = if (isLoop) {
+            (((curIdx + offset * dir) % size) + size) % size
+        } else {
+            (curIdx + offset * dir).coerceIn(0, size - 1)
+        }
+
+        val previewCur = lineStations[targetIdx]
+        val previewPrev = stationAt(targetIdx - dir)
+        val previewNext = stationAt(targetIdx + dir)
+        val stepLabel = if (offset > 0) "+${offset}역" else "${offset}역"
+
+        return baseState.copy(
+            prevStation = previewPrev,
+            currentStation = previewCur,
+            nextStation = previewNext,
+            isPreviewMode = true,
+            statusMessage = "👀 미리보기 ($stepLabel) · 10초 후 현위치 복귀"
         )
     }
 
@@ -148,9 +234,9 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         val cur = currentState.currentStation ?: return currentState
         val next = currentState.nextStation
         val msg = if (next != null) {
-            "지하 구간(GPS 약함) · ${cur.name} → ${next.name} 유지 중"
+            "지하 구간(신호 약함) · ${cur.name} → ${next.name} 유지 중"
         } else {
-            "지하 구간(GPS 약함) · ${cur.name}역 기준 대기 중"
+            "지하 구간(신호 약함) · ${cur.name}역 기준 대기 중"
         }
         return currentState.copy(isSignalWeak = true, statusMessage = msg)
     }
@@ -158,7 +244,8 @@ class SubwayRouteEngine(private val repository: StationRepository) {
     private fun selectBestStation(candidates: List<Pair<Station, Double>>): Pair<Station, Double> {
         val currentActive = lockedLine ?: activeLine ?: return candidates.first()
         val sameLineCandidate = candidates.firstOrNull {
-            (it.first.line == currentActive || it.first.shortLine == currentActive) && it.second <= ARRIVAL_RADIUS_M * 1.4
+            (it.first.line == currentActive || it.first.shortLine == currentActive) &&
+                it.second <= ARRIVAL_RADIUS_M * 1.4
         }
         return sameLineCandidate ?: candidates.first()
     }
@@ -175,7 +262,6 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         if (prev.line == newStation.line) {
             val lineSize = repository.getStationsByLine(newStation.line).size
             var delta = newStation.seq - prev.seq
-            // 2호선 순환선 경계 보정
             if (newStation.line == "2호선" && kotlin.math.abs(delta) > lineSize / 2) {
                 delta = -delta
             }

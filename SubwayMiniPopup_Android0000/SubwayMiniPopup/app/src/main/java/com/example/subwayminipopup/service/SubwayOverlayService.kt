@@ -16,6 +16,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -23,10 +27,12 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.example.subwayminipopup.MainActivity
 import com.example.subwayminipopup.R
+import com.example.subwayminipopup.data.DestinationAlertLevel
 import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
 import com.example.subwayminipopup.location.SubwayRouteEngine
@@ -36,16 +42,21 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import java.util.Locale
+import kotlin.math.abs
 
-class SubwayOverlayService : Service() {
+class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_START = "com.example.subwayminipopup.START"
         const val ACTION_START_AUTO = "com.example.subwayminipopup.START_AUTO"
         const val ACTION_START_SIMULATION = "com.example.subwayminipopup.START_SIMULATION"
         const val ACTION_SET_LINE = "com.example.subwayminipopup.SET_LINE"
+        const val ACTION_SET_DESTINATION = "com.example.subwayminipopup.SET_DESTINATION"
+        const val ACTION_SET_STYLE = "com.example.subwayminipopup.SET_STYLE"
         const val ACTION_STOP = "com.example.subwayminipopup.STOP"
         const val EXTRA_LINE = "extra_line"
+        const val EXTRA_DESTINATION = "extra_destination"
         private const val CHANNEL_ID = "subway_overlay_channel"
         private const val NOTIFICATION_ID = 1001
 
@@ -60,7 +71,8 @@ class SubwayOverlayService : Service() {
             "7호선" to "7",
             "8호선" to "8",
             "9호선" to "9",
-            "인천1호선" to "인천1"
+            "인천1호선" to "인천1",
+            "인천2호선" to "인천2"
         )
     }
 
@@ -69,19 +81,28 @@ class SubwayOverlayService : Service() {
     private lateinit var repository: StationRepository
     private lateinit var routeEngine: SubwayRouteEngine
 
+    private var tts: TextToSpeech? = null
+    private var isTtsReady = false
+
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var isCollapsed = false
     private var isLinePickerOpen = false
     private var isSimulating = false
+    private var previewOffset = 0
+    private var lastAlertKey: String = ""
     private var currentState = SubwayRouteState()
 
     private val handler = Handler(Looper.getMainLooper())
+    private val previewResetRunnable = Runnable {
+        previewOffset = 0
+        updateOverlayUi(currentState)
+    }
     private val staleCheckRunnable = object : Runnable {
         override fun run() {
             if (!isSimulating) {
                 currentState = routeEngine.markSignalWeakIfStale(currentState)
-                updateOverlayUi(currentState)
+                updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
             }
             handler.postDelayed(this, 10_000L)
         }
@@ -92,7 +113,8 @@ class SubwayOverlayService : Service() {
             if (isSimulating) return
             val loc = result.lastLocation ?: return
             currentState = routeEngine.onLocationUpdate(loc)
-            updateOverlayUi(currentState)
+            handleDestinationAlert(currentState)
+            updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
             updateNotification(currentState)
         }
     }
@@ -103,15 +125,24 @@ class SubwayOverlayService : Service() {
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         repository = StationRepository(this)
         routeEngine = SubwayRouteEngine(repository)
+        tts = TextToSpeech(this, this)
 
-        val savedLine = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
-            .getString("selected_line", "AUTO")
-        routeEngine.setLockedLine(savedLine)
+        val prefs = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+        routeEngine.setLockedLine(prefs.getString("selected_line", "AUTO"))
+        routeEngine.destinationStationName = prefs.getString("destination_station", null)
 
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("지하철 위치 추적 준비 중..."))
         showOverlayWindow()
+        applyPopupStyle()
         handler.postDelayed(staleCheckRunnable, 10_000L)
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val res = tts?.setLanguage(Locale.KOREAN)
+            isTtsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -123,6 +154,14 @@ class SubwayOverlayService : Service() {
             ACTION_SET_LINE -> {
                 val chosen = intent.getStringExtra(EXTRA_LINE) ?: "AUTO"
                 applySelectedLine(chosen)
+            }
+            ACTION_SET_DESTINATION -> {
+                val dest = intent.getStringExtra(EXTRA_DESTINATION)
+                routeEngine.destinationStationName = dest?.takeIf { it.isNotBlank() }
+                lastAlertKey = ""
+            }
+            ACTION_SET_STYLE -> {
+                applyPopupStyle()
             }
             ACTION_START_SIMULATION -> {
                 isSimulating = true
@@ -140,12 +179,25 @@ class SubwayOverlayService : Service() {
         return START_STICKY
     }
 
+    private fun applyPopupStyle() {
+        val view = overlayView ?: return
+        val prefs = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+        val alphaPct = prefs.getInt("popup_alpha", 92).coerceIn(50, 100)
+        val textScale = prefs.getFloat("popup_scale", 1.0f).coerceIn(0.85f, 1.25f)
+
+        view.alpha = alphaPct / 100f
+        view.findViewById<TextView>(R.id.tvPrevStation).textSize = 12f * textScale
+        view.findViewById<TextView>(R.id.tvCurrentStation).textSize = 15.5f * textScale
+        view.findViewById<TextView>(R.id.tvNextStation).textSize = 13f * textScale
+    }
+
     private fun applySelectedLine(lineKey: String) {
         getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
             .edit()
             .putString("selected_line", lineKey)
             .apply()
 
+        previewOffset = 0
         val updated = routeEngine.setLockedLine(lineKey)
         if (updated != null) {
             currentState = updated
@@ -184,7 +236,7 @@ class SubwayOverlayService : Service() {
     private fun startSimulation(targetLine: String) {
         routeEngine.reset()
         routeEngine.setLockedLine(targetLine)
-        val demoStations = repository.getStationsByLine(targetLine).take(8)
+        val demoStations = repository.getStationsByLine(targetLine).take(10)
         var step = 0
 
         val simRunnable = object : Runnable {
@@ -197,13 +249,55 @@ class SubwayOverlayService : Service() {
                     speed = 14.0f
                 }
                 currentState = routeEngine.onLocationUpdate(fakeLoc)
-                updateOverlayUi(currentState)
+                handleDestinationAlert(currentState)
+                updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
                 updateNotification(currentState)
                 step++
                 handler.postDelayed(this, 2500L)
             }
         }
         handler.post(simRunnable)
+    }
+
+    private fun handleDestinationAlert(state: SubwayRouteState) {
+        if (state.alertLevel == DestinationAlertLevel.NONE) return
+        val curName = state.currentStation?.name ?: return
+        val key = "${state.alertLevel.name}_$curName"
+        if (key == lastAlertKey) return
+        lastAlertKey = key
+
+        val prefs = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+        val vibrateEnabled = prefs.getBoolean("alert_vibrate", true)
+        val ttsEnabled = prefs.getBoolean("alert_tts", false)
+
+        if (vibrateEnabled) {
+            triggerVibration(state.alertLevel == DestinationAlertLevel.ARRIVED)
+        }
+        if (ttsEnabled && isTtsReady) {
+            val speech = when (state.alertLevel) {
+                DestinationAlertLevel.ONE_STOP_BEFORE ->
+                    "다음 역은 목적지인 ${state.nextStation?.name ?: ""}역입니다. 내리실 준비를 하세요."
+                DestinationAlertLevel.ARRIVED ->
+                    "이번 역은 목적지인 ${curName}역입니다."
+                else -> ""
+            }
+            if (speech.isNotEmpty()) {
+                tts?.speak(speech, TextToSpeech.QUEUE_FLUSH, null, key)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerVibration(isArrival: Boolean) {
+        val pattern = if (isArrival) longArrayOf(0, 350, 150, 350) else longArrayOf(0, 250)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = getSystemService(VibratorManager::class.java)
+            vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        } else {
+            @Suppress("DEPRECATION")
+            val v = getSystemService(Vibrator::class.java)
+            v?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
@@ -252,11 +346,12 @@ class SubwayOverlayService : Service() {
         val linePickerScroll = view.findViewById<HorizontalScrollView>(R.id.linePickerScroll)
         val linePickerContainer = view.findViewById<LinearLayout>(R.id.linePickerContainer)
         val routeContainer = view.findViewById<LinearLayout>(R.id.routeContainer)
+        val progressTransit = view.findViewById<ProgressBar>(R.id.progressTransit)
         val tvStatusDetail = view.findViewById<TextView>(R.id.tvStatusDetail)
+        val btnReverse = view.findViewById<TextView>(R.id.btnReverse)
         val btnCollapse = view.findViewById<TextView>(R.id.btnCollapse)
         val btnClose = view.findViewById<TextView>(R.id.btnClose)
 
-        // 호선 선택 칩 동적 생성 (자동, 1~9호선, 인천1호선)
         SUPPORTED_LINES.forEach { (lineKey, label) ->
             val chip = TextView(this).apply {
                 text = label
@@ -286,9 +381,72 @@ class SubwayOverlayService : Service() {
             linePickerScroll.visibility = if (isLinePickerOpen) View.VISIBLE else View.GONE
         }
 
+        btnReverse.setOnClickListener {
+            previewOffset = 0
+            routeEngine.reverseDirection()?.let {
+                currentState = it
+                updateOverlayUi(currentState)
+                updateNotification(currentState)
+            }
+        }
+
+        // 역 구간 좌우 스와이프 시 앞뒤 역 미리보기 (10초 후 현위치 자동 복귀)
+        var swipeStartX = 0f
+        var swipeStartY = 0f
+        var dragStartWinX = 0
+        var dragStartWinY = 0
+        var isDraggingWindow = false
+
+        routeContainer.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    swipeStartX = event.rawX
+                    swipeStartY = event.rawY
+                    dragStartWinX = params.x
+                    dragStartWinY = params.y
+                    isDraggingWindow = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - swipeStartX
+                    val dy = event.rawY - swipeStartY
+                    if (!isDraggingWindow && abs(dy) > 25 && abs(dy) > abs(dx)) {
+                        isDraggingWindow = true
+                    }
+                    if (isDraggingWindow) {
+                        params.x = dragStartWinX + dx.toInt()
+                        params.y = dragStartWinY + dy.toInt()
+                        windowManager.updateViewLayout(view, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = event.rawX - swipeStartX
+                    val dy = event.rawY - swipeStartY
+                    if (!isDraggingWindow && abs(dx) > 40 && abs(dx) > abs(dy)) {
+                        if (dx < 0) previewOffset += 1 else previewOffset -= 1
+                        handler.removeCallbacks(previewResetRunnable)
+                        if (previewOffset != 0) {
+                            handler.postDelayed(previewResetRunnable, 10_000L)
+                        }
+                        updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
+                    } else if (!isDraggingWindow && abs(dx) < 15 && abs(dy) < 15 && previewOffset != 0) {
+                        // 미리보기 중 역 구간을 한 번 탭하면 즉시 현위치로 복귀
+                        handler.removeCallbacks(previewResetRunnable)
+                        previewOffset = 0
+                        updateOverlayUi(currentState)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
         btnCollapse.setOnClickListener {
             isCollapsed = !isCollapsed
-            tvStatusDetail.visibility = if (isCollapsed) View.GONE else View.VISIBLE
+            val vis = if (isCollapsed) View.GONE else View.VISIBLE
+            tvStatusDetail.visibility = vis
+            progressTransit.visibility = vis
             btnCollapse.text = if (isCollapsed) "+" else "—"
             routeContainer.visibility = View.VISIBLE
         }
@@ -309,6 +467,7 @@ class SubwayOverlayService : Service() {
         val tvPrev = view.findViewById<TextView>(R.id.tvPrevStation)
         val tvCur = view.findViewById<TextView>(R.id.tvCurrentStation)
         val tvNext = view.findViewById<TextView>(R.id.tvNextStation)
+        val progressBar = view.findViewById<ProgressBar>(R.id.progressTransit)
         val tvStatus = view.findViewById<TextView>(R.id.tvStatusDetail)
 
         val baseLineText = state.shortLine.ifEmpty { "자동" }
@@ -316,17 +475,29 @@ class SubwayOverlayService : Service() {
         tvLineBadge.text = "$baseLineText$lockMark"
 
         val badgeBg = tvLineBadge.background as? GradientDrawable
-        try {
-            badgeBg?.setColor(Color.parseColor(state.lineColorHex))
+        val lineColor = try {
+            Color.parseColor(state.lineColorHex)
         } catch (_: IllegalArgumentException) {
-            badgeBg?.setColor(Color.parseColor("#0052A4"))
+            Color.parseColor("#0052A4")
         }
+        badgeBg?.setColor(lineColor)
 
         tvDirection.text = state.directionLabel
         tvPrev.text = state.prevStation?.name ?: "출발"
         tvCur.text = state.currentStation?.name ?: "탐색 중"
         tvNext.text = state.nextStation?.name ?: "미정"
         tvStatus.text = state.statusMessage
+
+        progressBar.progress = if (state.isPreviewMode) 100 else state.progressPercent
+
+        // 목적지 알림 시 텍스트 강조
+        tvStatus.setTextColor(
+            when (state.alertLevel) {
+                DestinationAlertLevel.ARRIVED -> Color.parseColor("#4ADE80")
+                DestinationAlertLevel.ONE_STOP_BEFORE -> Color.parseColor("#FBBF24")
+                DestinationAlertLevel.NONE -> if (state.isPreviewMode) Color.parseColor("#93C5FD") else Color.parseColor("#9CA3AF")
+            }
+        )
     }
 
     private fun createNotificationChannel() {
@@ -380,6 +551,8 @@ class SubwayOverlayService : Service() {
         isSimulating = false
         handler.removeCallbacksAndMessages(null)
         stopLocationUpdates()
+        tts?.stop()
+        tts?.shutdown()
         overlayView?.let {
             windowManager.removeView(it)
             overlayView = null

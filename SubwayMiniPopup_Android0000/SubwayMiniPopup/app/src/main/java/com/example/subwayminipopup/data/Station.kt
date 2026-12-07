@@ -11,6 +11,12 @@ data class Station(
     val lng: Double
 )
 
+enum class DestinationAlertLevel {
+    NONE,
+    ONE_STOP_BEFORE,
+    ARRIVED
+}
+
 data class SubwayRouteState(
     val line: String = "",
     val shortLine: String = "",
@@ -20,7 +26,11 @@ data class SubwayRouteState(
     val nextStation: Station? = null,
     val directionLabel: String = "이동 방향 탐색 중",
     val distanceMeters: Int = 0,
+    val progressPercent: Int = 0,
+    val transferLines: List<String> = emptyList(),
+    val alertLevel: DestinationAlertLevel = DestinationAlertLevel.NONE,
     val isInTransit: Boolean = false,
     val isSignalWeak: Boolean = false,
+    val isPreviewMode: Boolean = false,
     val statusMessage: String = "GPS 신호를 수신하고 있습니다..."
 )
