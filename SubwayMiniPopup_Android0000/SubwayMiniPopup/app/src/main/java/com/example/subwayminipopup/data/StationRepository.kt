@@ -43,7 +43,7 @@ class StationRepository(private val context: Context) {
         lineFilter: String? = null,
         limit: Int = 5
     ): List<Pair<Station, Double>> {
-        val pool = if (lineFilter.isNullOrBlank()) stations else stations.filter { it.line == lineFilter }
+        val pool = if (lineFilter.isNullOrBlank()) stations else stations.filter { it.line == lineFilter || it.shortLine == lineFilter }
         return pool
             .map { it to haversineMeters(lat, lng, it.lat, it.lng) }
             .sortedBy { it.second }

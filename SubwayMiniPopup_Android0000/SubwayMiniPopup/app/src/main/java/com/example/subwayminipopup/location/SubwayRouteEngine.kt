@@ -66,13 +66,15 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         val distanceM = matchedPair.second.toInt()
 
         if (distanceM > CORRIDOR_RADIUS_M) {
+            val kmStr = String.format("%.1fkm", distanceM / 1000.0)
             return SubwayRouteState(
                 line = nearest.line,
                 shortLine = nearest.shortLine,
                 lineColorHex = nearest.colorHex,
-                currentStation = nearest,
+                currentStation = null,
                 distanceMeters = distanceM,
-                statusMessage = "${nearest.line} 반경 밖 (가장 가까운 역: ${nearest.name}, ${distanceM}m)"
+                directionLabel = "역 반경 밖",
+                statusMessage = "가까운 역: ${nearest.name} ($kmStr)"
             )
         }
 
@@ -156,7 +158,7 @@ class SubwayRouteEngine(private val repository: StationRepository) {
     private fun selectBestStation(candidates: List<Pair<Station, Double>>): Pair<Station, Double> {
         val currentActive = lockedLine ?: activeLine ?: return candidates.first()
         val sameLineCandidate = candidates.firstOrNull {
-            it.first.line == currentActive && it.second <= ARRIVAL_RADIUS_M * 1.4
+            (it.first.line == currentActive || it.first.shortLine == currentActive) && it.second <= ARRIVAL_RADIUS_M * 1.4
         }
         return sameLineCandidate ?: candidates.first()
     }
