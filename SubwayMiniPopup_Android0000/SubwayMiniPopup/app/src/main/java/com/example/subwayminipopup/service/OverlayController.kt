@@ -283,9 +283,45 @@ class OverlayController(
 
     private fun updateWidth() {
         val screenW = context.resources.displayMetrics.widthPixels
+        if (collapsed && collapsedWidthPx > 0) {
+            params.width = collapsedWidthPx.coerceAtMost(screenW - dp(12f).toInt())
+            return
+        }
         val base = if (collapsed) 240f else 300f
         val target = (dp(base) * scale).toInt().coerceAtMost(screenW - dp(12f).toInt())
         params.width = target
+    }
+
+    /** 접은 창 폭: 글자에 맞춰 넓힘 */
+    private var collapsedWidthPx = 0
+
+    /**
+     * 접은 창 1행 "현재역 › 다음역"을 자르지 않고 다 보여줌.
+     * 한 줄에 들어가면 창을 그만큼 넓히고, 화면 폭을 넘으면 두 줄(현재역 / › 다음역)로 나눔.
+     */
+    private fun fitCollapsedHeader(cur: String, next: String) {
+        val r = root ?: return
+        val screenW = context.resources.displayMetrics.widthPixels
+        val maxW = screenW - dp(12f).toInt()
+        val minW = (dp(200f) * scale).toInt().coerceAtMost(maxW)
+        val side = dp(32f * scale).toInt() + dp(5f * scale.coerceAtMost(1.4f)).toInt()
+        val badgeW = tvBadge.paint.measureText(tvBadge.text.toString()) + tvBadge.paddingLeft + tvBadge.paddingRight
+        val fixed = r.paddingLeft + r.paddingRight + badgeW + dp(4f) + side * 2 + dp(10f)
+        val paint = tvDirection.paint
+        val one = if (next.isEmpty()) cur else "$cur › $next"
+        val oneW = paint.measureText(one)
+        val width: Float
+        if (next.isEmpty() || fixed + oneW <= maxW) {
+            tvDirection.maxLines = 1
+            tvDirection.text = one
+            width = fixed + oneW
+        } else {
+            val second = "› $next"
+            tvDirection.maxLines = 2
+            tvDirection.text = "$cur\n$second"
+            width = fixed + maxOf(paint.measureText(cur), paint.measureText(second))
+        }
+        collapsedWidthPx = width.toInt().coerceIn(minW, maxW)
     }
 
     // ───────────────────────── 표시 ─────────────────────────
@@ -324,10 +360,18 @@ class OverlayController(
             s.directionLabel.contains("확인") -> "?"
             else -> "종점"
         }
-        tvDirection.text = if (collapsed) {
-            curName + if (nextName.isNotEmpty()) " › $nextName" else ""
+        if (collapsed) {
+            applyHeaderStyle()
+            fitCollapsedHeader(curName, nextName)
+            val before = params.width
+            updateWidth()
+            if (params.width != before) {
+                clampPosition()
+                root?.let { v -> runCatching { wm.updateViewLayout(v, params) } }
+            }
         } else {
-            s.directionLabel + if (s.directionGuessed) " (추정)" else ""
+            tvDirection.maxLines = 1
+            tvDirection.text = s.directionLabel + if (s.directionGuessed) " (추정)" else ""
         }
 
         tvPrev.text = s.prevStation?.name ?: "출발"
