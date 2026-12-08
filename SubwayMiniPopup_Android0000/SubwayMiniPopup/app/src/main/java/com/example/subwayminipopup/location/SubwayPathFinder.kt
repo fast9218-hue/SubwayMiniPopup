@@ -1,170 +1,142 @@
 package com.example.subwayminipopup.location
 
+import com.example.subwayminipopup.data.RoutePlan
+import com.example.subwayminipopup.data.RouteSegment
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationRepository
 import java.util.PriorityQueue
-
-data class RouteGuidance(
-    val remainingStops: Int,
-    val transferCount: Int,
-    val estimatedMinutes: Int,
-    val nextTransferStation: String?,
-    val nextTransferToLine: String?,
-    val nextTransferBound: String?
-)
+import kotlin.math.roundToInt
 
 /**
- * 다익스트라(Dijkstra) 최단 시간 경로 탐색기
- * - 일반 역간 이동: 2분
- * - 타 노선 환승(이동+대기): 7분 가중치 (실제 체감 환승 시간 반영)
+ * 시간 기준 최단 경로 탐색 (다익스트라).
+ * - 역간 소요시간 = 정차 30초 + 실제 거리 / 운행속도
+ * - 환승 = 5분 (걷기 + 대기)
+ * 원본은 "역 수 × 2분"으로만 계산해서 장거리 구간 ETA가 크게 틀렸습니다.
  */
-class SubwayPathFinder(private val repository: StationRepository) {
+class SubwayPathFinder(private val repo: StationRepository) {
 
-    private data class Edge(val toId: String, val isTransfer: Boolean)
-    private data class NodeCost(val id: String, val cost: Int) : Comparable<NodeCost> {
-        override fun compareTo(other: NodeCost): Int = this.cost.compareTo(other.cost)
-    }
-
-    private val stationById: Map<String, Station> by lazy {
-        repository.getAllStations().associateBy { it.id }
-    }
+    private class Edge(val to: Station, val seconds: Int, val transfer: Boolean)
 
     private val adjacency: Map<String, List<Edge>> by lazy { buildGraph() }
 
     private fun buildGraph(): Map<String, List<Edge>> {
-        val adj = HashMap<String, MutableList<Edge>>()
-        val all = repository.getAllStations()
-        all.forEach { adj[it.id] = mutableListOf() }
-
-        val byLine = all.groupBy { it.line }
-        byLine.forEach { (line, list) ->
-            val sorted = list.sortedBy { it.seq }
-            for (i in 0 until sorted.lastIndex) {
-                val a = sorted[i].id
-                val b = sorted[i + 1].id
-                adj[a]?.add(Edge(b, isTransfer = false))
-                adj[b]?.add(Edge(a, isTransfer = false))
-            }
-            if (line == "2호선" && sorted.size > 2) {
-                val first = sorted.first().id
-                val last = sorted.last().id
-                adj[first]?.add(Edge(last, isTransfer = false))
-                adj[last]?.add(Edge(first, isTransfer = false))
-            }
+        val adj = HashMap<String, MutableList<Edge>>(repo.stations.size * 2)
+        repo.stations.forEach { adj[it.id] = ArrayList(4) }
+        for (line in repo.stations.map { it.line }.distinct()) {
+            val list = repo.lineStations(line)
+            for (i in 0 until list.size - 1) addRide(adj, list[i], list[i + 1])
+            if (repo.isCircular(line) && list.size > 2) addRide(adj, list.last(), list.first())
         }
-
-        val byCleanName = all.groupBy { StationRepository.cleanName(it.name) }
-        byCleanName.values.forEach { group ->
-            if (group.size > 1) {
-                for (i in group.indices) {
-                    for (j in i + 1 until group.size) {
-                        val a = group[i]
-                        val b = group[j]
-                        adj[a.id]?.add(Edge(b.id, isTransfer = true))
-                        adj[b.id]?.add(Edge(a.id, isTransfer = true))
-                    }
-                }
+        repo.stations.groupBy { it.cleanName }.values.filter { it.size > 1 }.forEach { group ->
+            for (a in group) for (b in group) {
+                if (a.id != b.id) adj.getValue(a.id).add(Edge(b, TRANSFER_SEC, true))
             }
         }
         return adj
     }
 
-    fun findGuidance(currentStation: Station, destinationName: String): RouteGuidance? {
-        val destClean = StationRepository.cleanName(destinationName)
-        if (destClean.isBlank()) return null
-        if (StationRepository.cleanName(currentStation.name) == destClean) {
-            return RouteGuidance(0, 0, 0, null, null, null)
-        }
-
-        val dist = HashMap<String, Int>()
-        val parent = HashMap<String, String?>()
-        val pq = PriorityQueue<NodeCost>()
-
-        dist[currentStation.id] = 0
-        parent[currentStation.id] = null
-        pq.add(NodeCost(currentStation.id, 0))
-
-        var goalId: String? = null
-
-        while (pq.isNotEmpty()) {
-            val (u, uCost) = pq.poll() ?: break
-            val bestRecorded = dist[u] ?: Int.MAX_VALUE
-            if (uCost > bestRecorded) continue
-
-            val uStation = stationById[u] ?: continue
-            if (StationRepository.cleanName(uStation.name) == destClean) {
-                goalId = u
-                break
-            }
-
-            for (edge in adjacency[u].orEmpty()) {
-                val weight = if (edge.isTransfer) 7 else 2
-                val newCost = uCost + weight
-                val oldCost = dist[edge.toId]
-                if (oldCost == null || newCost < oldCost) {
-                    dist[edge.toId] = newCost
-                    parent[edge.toId] = u
-                    pq.add(NodeCost(edge.toId, newCost))
-                }
-            }
-        }
-
-        val finalGoal = goalId ?: return null
-        val path = mutableListOf<Station>()
-        var cur: String? = finalGoal
-        while (cur != null) {
-            stationById[cur]?.let { path.add(it) }
-            cur = parent[cur]
-        }
-        path.reverse()
-        if (path.size < 2) return RouteGuidance(0, 0, 0, null, null, null)
-
-        var stops = 0
-        var transfers = 0
-        var firstTransferStation: String? = null
-        var firstTransferLine: String? = null
-        var firstTransferBound: String? = null
-
-        for (i in 0 until path.lastIndex) {
-            val a = path[i]
-            val b = path[i + 1]
-            if (a.line != b.line) {
-                transfers += 1
-                if (firstTransferStation == null) {
-                    firstTransferStation = StationRepository.cleanName(a.name)
-                    firstTransferLine = b.shortLine
-                    val nextOnNewLine = path.getOrNull(i + 2)
-                    if (nextOnNewLine != null && nextOnNewLine.line == b.line) {
-                        firstTransferBound = computeBoundLabel(b, nextOnNewLine)
-                    }
-                }
-            } else {
-                stops += 1
-            }
-        }
-
-        val etaMinutes = (stops * 2 + transfers * 5).coerceAtLeast(1)
-
-        return RouteGuidance(
-            remainingStops = stops,
-            transferCount = transfers,
-            estimatedMinutes = etaMinutes,
-            nextTransferStation = firstTransferStation,
-            nextTransferToLine = firstTransferLine,
-            nextTransferBound = firstTransferBound
-        )
+    private fun addRide(adj: HashMap<String, MutableList<Edge>>, a: Station, b: Station) {
+        val sec = rideSeconds(a, b)
+        adj.getValue(a.id).add(Edge(b, sec, false))
+        adj.getValue(b.id).add(Edge(a, sec, false))
     }
 
-    private fun computeBoundLabel(from: Station, to: Station): String {
-        val lineStations = repository.getStationsByLine(from.line)
-        if (lineStations.isEmpty()) return ""
-        val size = lineStations.size
-        var delta = to.seq - from.seq
-        if (from.line == "2호선") {
-            if (kotlin.math.abs(delta) > size / 2) delta = -delta
-            return if (delta > 0) "외선순환" else "내선순환"
+    /** [origin]에서 [destinationName](역 이름)까지의 경로. 못 찾으면 null. */
+    fun plan(origin: Station, destinationName: String): RoutePlan? {
+        val target = StationRepository.cleanName(destinationName)
+        if (target.isBlank()) return null
+        if (origin.cleanName == target) return RoutePlan(origin, emptyList(), 0)
+
+        val dist = HashMap<String, Int>()
+        val prev = HashMap<String, Station>()
+        val pq = PriorityQueue<Pair<Station, Int>>(compareBy { it.second })
+        dist[origin.id] = 0
+        pq.add(origin to 0)
+        var found: Station? = null
+        while (pq.isNotEmpty()) {
+            val (node, cost) = pq.poll()!!
+            if (cost > (dist[node.id] ?: Int.MAX_VALUE)) continue
+            if (node.cleanName == target) {
+                found = node
+                break
+            }
+            for (e in adjacency[node.id].orEmpty()) {
+                // 출발역에서 같은 계열 노선(예: 1호선 ↔ 1호선(경부))으로 바꾸는 건 '어느 열차를 타느냐'일 뿐이라 비용 0
+                val edgeCost = if (e.transfer && node.id == origin.id && e.to.shortLine == origin.shortLine) 0 else e.seconds
+                val nc = cost + edgeCost
+                if (nc < (dist[e.to.id] ?: Int.MAX_VALUE)) {
+                    dist[e.to.id] = nc
+                    prev[e.to.id] = node
+                    pq.add(e.to to nc)
+                }
+            }
         }
-        val terminal = if (delta > 0) lineStations.lastOrNull() else lineStations.firstOrNull()
-        return terminal?.name?.let { "${StationRepository.cleanName(it)} 방면" } ?: ""
+        val end = found ?: return null
+
+        val path = ArrayList<Station>()
+        var cur: Station? = end
+        while (cur != null) {
+            path.add(cur)
+            cur = prev[cur.id]
+        }
+        path.reverse()
+        val segments = buildSegments(path)
+        return RoutePlan(origin, segments, dist[end.id] ?: 0, isRealTransferAtOrigin(origin, segments))
+    }
+
+    /**
+     * 출발역에서 노선이 바뀌는 경로가 '진짜 환승'인지 판단.
+     * 1호선 ↔ 1호선(경부)처럼 같은 선로를 함께 쓰는 구간이면, 다음 역이 원래 노선에서도
+     * 바로 옆 역이므로 같은 열차로 계속 가는 것으로 봅니다.
+     */
+    private fun isRealTransferAtOrigin(origin: Station, segments: List<RouteSegment>): Boolean {
+        val first = segments.firstOrNull() ?: return false
+        if (first.line == origin.line) return false
+        if (first.shortLine != origin.shortLine) return true
+        val next = first.stations.getOrNull(1) ?: return true
+        val around = listOfNotNull(repo.neighbor(origin, 1), repo.neighbor(origin, -1))
+        return around.none { it.cleanName == next.cleanName }
+    }
+
+    private fun buildSegments(path: List<Station>): List<RouteSegment> {
+        val segments = ArrayList<RouteSegment>()
+        var current = ArrayList<Station>()
+        fun flush() {
+            if (current.size >= 2) {
+                val dir = repo.directionBetween(current[0], current[1])
+                var sec = 0
+                for (i in 0 until current.size - 1) sec += rideSeconds(current[i], current[i + 1])
+                val first = current.first()
+                segments.add(
+                    RouteSegment(
+                        line = first.line,
+                        shortLine = first.shortLine,
+                        colorHex = first.colorHex,
+                        stations = current.toList(),
+                        boundLabel = repo.directionLabel(first.line, dir),
+                        seconds = sec,
+                    )
+                )
+            }
+            current = ArrayList()
+        }
+        for (st in path) {
+            if (current.isNotEmpty() && current.last().line != st.line) flush()
+            current.add(st)
+        }
+        flush()
+        return segments
+    }
+
+    companion object {
+        /** 역 정차 시간 */
+        const val DWELL_SEC = 30.0
+        /** 평균 주행 속도 (m/s, 약 38km/h) */
+        const val CRUISE_MPS = 10.5
+        /** 환승 시간 (이동 + 대기) */
+        const val TRANSFER_SEC = 300
+
+        fun rideSeconds(a: Station, b: Station): Int =
+            (DWELL_SEC + StationRepository.distance(a, b) / CRUISE_MPS).roundToInt().coerceAtLeast(60)
     }
 }

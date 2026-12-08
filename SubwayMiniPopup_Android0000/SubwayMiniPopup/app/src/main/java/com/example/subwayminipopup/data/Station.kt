@@ -1,43 +1,30 @@
 package com.example.subwayminipopup.data
 
+/**
+ * 역 하나 (호선별로 별도 항목). 같은 이름의 역이 여러 호선에 있으면 환승역입니다.
+ * stations.json 형식과 1:1로 대응합니다.
+ */
 data class Station(
     val id: String,
     val name: String,
+    /** 노선 이름. 예: "1호선", "1호선(경부)", "인천1호선" */
     val line: String,
+    /** 노선 계열(잠금 키). 예: "1호선", "인천1" */
     val shortLine: String,
     val colorHex: String,
     val seq: Int,
     val lat: Double,
-    val lng: Double
-)
-
-enum class DestinationAlertLevel {
-    NONE,
-    ONE_STOP_BEFORE_TRANSFER,
-    ARRIVED_TRANSFER,
-    ONE_STOP_BEFORE,
-    ARRIVED
+    val lng: Double,
+) {
+    /** 괄호를 뗀 역 이름. 예: "불암산(당고개)" → "불암산" */
+    val cleanName: String get() = StationRepository.cleanName(name)
 }
 
-data class SubwayRouteState(
-    val line: String = "",
-    val shortLine: String = "",
-    val lineColorHex: String = "#0052A4",
-    val prevStation: Station? = null,
-    val currentStation: Station? = null,
-    val nextStation: Station? = null,
-    val directionLabel: String = "이동 방향 탐색 중",
-    val distanceMeters: Int = 0,
-    val progressPercent: Int = 0,
-    val transferLines: List<String> = emptyList(),
-    val alertLevel: DestinationAlertLevel = DestinationAlertLevel.NONE,
-    val nextTransferStationName: String? = null,
-    val nextTransferTargetLine: String? = null,
-    val nextTransferBound: String? = null,
-    val fastTransferDoor: String? = null,
-    val remainingStopsToGoal: Int? = null,
-    val isInTransit: Boolean = false,
-    val isSignalWeak: Boolean = false,
-    val isPreviewMode: Boolean = false,
-    val statusMessage: String = "GPS 신호를 수신하고 있습니다..."
-)
+/** 같은 이름으로 묶인 역(환승역이면 여러 호선). 검색 결과 단위. */
+data class StationGroup(val name: String, val stations: List<Station>) {
+    /** 이 역을 지나는 노선 계열 목록 (중복 제거, 정렬) */
+    val families: List<String> get() = stations.map { it.shortLine }.distinct()
+}
+
+/** 호선 선택 칩에 쓰는 노선 계열 정보 */
+data class LineFamily(val key: String, val label: String, val colorHex: String)

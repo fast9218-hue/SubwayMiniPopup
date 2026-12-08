@@ -1,2 +1,1 @@
-# Keep data models if using reflection/serialization
--keep class com.example.subwayminipopup.data.** { *; }
+# 기본 규칙으로 충분합니다 (release에서 난독화 끔).

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">지하철 미니 전광판</string>
-    <string name="channel_name">지하철 위치 추적</string>
+    <string name="shortcut_start_short">전광판 켜기</string>
+    <string name="shortcut_start_long">지하철 미니 전광판 켜기</string>
+    <string name="shortcut_stop_short">전광판 끄기</string>
+    <string name="shortcut_stop_long">지하철 미니 전광판 끄기</string>
 </resources>

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 앱 아이콘 길게 누르기 → 바로 켜기/끄기 -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="quick_start"
+        android:shortcutLongLabel="@string/shortcut_start_long"
+        android:shortcutShortLabel="@string/shortcut_start_short">
+        <intent
+            android:action="com.example.subwayminipopup.action.QUICK_START"
+            android:targetClass="com.example.subwayminipopup.MainActivity"
+            android:targetPackage="com.example.subwayminipopup" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="quick_stop"
+        android:shortcutLongLabel="@string/shortcut_stop_long"
+        android:shortcutShortLabel="@string/shortcut_stop_short">
+        <intent
+            android:action="com.example.subwayminipopup.action.QUICK_STOP"
+            android:targetClass="com.example.subwayminipopup.MainActivity"
+            android:targetPackage="com.example.subwayminipopup" />
+    </shortcut>
+</shortcuts>

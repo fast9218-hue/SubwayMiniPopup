@@ -1,0 +1,97 @@
+package com.example.subwayminipopup.data
+
+/** 목적지/환승 알림 단계 (우선순위 높은 순으로 판정) */
+enum class DestinationAlertLevel {
+    NONE,
+    /** 환승역 N정거장 전 */
+    APPROACHING_TRANSFER,
+    /** 지금 역에서 환승 */
+    AT_TRANSFER,
+    /** 목적지 N정거장 전 */
+    APPROACHING,
+    /** 목적지 도착 */
+    ARRIVED,
+    /** 목적지를 지나침 */
+    PASSED,
+    /** 목적지 반대 방향으로 가는 중 */
+    WRONG_DIRECTION;
+
+    val isUrgent: Boolean get() = this == ARRIVED || this == PASSED || this == WRONG_DIRECTION
+}
+
+/** 위치 한 번 (안드로이드 Location과 분리해서 로직을 순수하게 유지) */
+data class Fix(
+    val lat: Double,
+    val lng: Double,
+    val timeMs: Long,
+    val speedMps: Float? = null,
+    val bearingDeg: Float? = null,
+    val accuracyM: Float? = null,
+)
+
+/** 한 노선으로 쭉 타는 구간 */
+data class RouteSegment(
+    val line: String,
+    val shortLine: String,
+    val colorHex: String,
+    val stations: List<Station>,
+    /** "소요산 방면", "외선순환" 등 */
+    val boundLabel: String,
+    val seconds: Int,
+) {
+    val from: Station get() = stations.first()
+    val to: Station get() = stations.last()
+    val stops: Int get() = stations.size - 1
+}
+
+/** 출발역 → 목적지 경로 */
+data class RoutePlan(
+    val origin: Station,
+    val segments: List<RouteSegment>,
+    val totalSeconds: Int,
+    /** 지금 서 있는 역에서 바로 다른 호선으로 갈아타야 하는 경우 */
+    val startsWithTransfer: Boolean = false,
+) {
+    val transfers: Int get() = (segments.size - 1).coerceAtLeast(0) + if (startsWithTransfer) 1 else 0
+    val totalStops: Int get() = segments.sumOf { it.stops }
+    val destination: Station? get() = segments.lastOrNull()?.to
+    val isArrived: Boolean get() = segments.isEmpty()
+    val totalMinutes: Int get() = ((totalSeconds + 59) / 60).coerceAtLeast(1)
+}
+
+/** 화면/알림에 그릴 현재 상태 */
+data class SubwayRouteState(
+    val line: String = "",
+    val shortLine: String = "",
+    val lineColorHex: String = "#64748B",
+    val prevStation: Station? = null,
+    val currentStation: Station? = null,
+    val nextStation: Station? = null,
+    val directionLabel: String = "",
+    /** 현재역까지 거리(m) */
+    val distanceMeters: Int = 0,
+    /** 현재역 → 다음역 진행률 0~100 */
+    val progressPercent: Int = 0,
+    val transferLines: List<String> = emptyList(),
+    val alertLevel: DestinationAlertLevel = DestinationAlertLevel.NONE,
+    val destinationName: String? = null,
+    val remainingStops: Int? = null,
+    val remainingMinutes: Int? = null,
+    /** 도착 예정 시각 "14:32" */
+    val etaText: String? = null,
+    val nextTransferStation: String? = null,
+    val nextTransferLine: String? = null,
+    val nextTransferBound: String? = null,
+    val fastTransferDoor: String? = null,
+    val stopsToTransfer: Int? = null,
+    val route: RoutePlan? = null,
+    /** 방향을 실제 이동이 아니라 목적지 기준으로 추정한 경우 */
+    val directionGuessed: Boolean = false,
+    val isSignalWeak: Boolean = false,
+    /** 신호가 끊겨 시간 기준으로 위치를 추정한 경우 */
+    val isEstimated: Boolean = false,
+    val isPreviewMode: Boolean = false,
+    val isLocked: Boolean = false,
+    val isOutOfRange: Boolean = false,
+    val statusMessage: String = "",
+)
