@@ -20,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -67,8 +68,13 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         const val ACTION_SET_DESTINATION = "com.example.subwayminipopup.SET_DESTINATION"
         const val ACTION_SET_STYLE = "com.example.subwayminipopup.SET_STYLE"
         const val ACTION_SET_ALERTS = "com.example.subwayminipopup.SET_ALERTS"
+        const val ACTION_SET_ROUTE_MODE = "com.example.subwayminipopup.SET_ROUTE_MODE"
         const val ACTION_REVERSE = "com.example.subwayminipopup.REVERSE"
         const val ACTION_DISMISS_ALERT = "com.example.subwayminipopup.DISMISS_ALERT"
+        /** 팝업 다시 띄우기 (접힌 것도 펼침) */
+        const val ACTION_SHOW_POPUP = "com.example.subwayminipopup.SHOW_POPUP"
+        /** 팝업이 숨어 있으면 보이게만 (앱 화면을 열 때) */
+        const val ACTION_ENSURE_POPUP = "com.example.subwayminipopup.ENSURE_POPUP"
         const val EXTRA_LINE = "extra_line"
         const val EXTRA_DESTINATION = "extra_destination"
 
@@ -145,6 +151,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         isRunning = true
         LiveStore.running = true
         engine.setLockedFamily(prefs.selectedLine, now())
+        engine.setRouteMode(prefs.routeMode, now())
         engine.setDestination(prefs.destination, now())
         tts = TextToSpeech(this, this)
         ensureOverlay()
@@ -182,10 +189,20 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 engine.alertStopsBefore = prefs.alertStopsBefore
                 engine.recompute(now())?.let { publish(it) }
             }
+            ACTION_SET_ROUTE_MODE -> {
+                firedAlertKeys.clear()
+                engine.setRouteMode(prefs.routeMode, now())?.let { publish(it) }
+            }
             ACTION_REVERSE -> onReverse()
             ACTION_DISMISS_ALERT -> {
                 Notifier.cancelAlert(this)
                 tts?.stop()
+            }
+            ACTION_SHOW_POPUP, ACTION_ENSURE_POPUP -> {
+                screenLocked = false
+                ensureOverlay()
+                overlay?.reveal(expand = intent.action == ACTION_SHOW_POPUP)
+                state?.let { overlay?.render(it, prefs.alertTts) }
             }
             ACTION_START_SIMULATION -> {
                 ensureOverlay()
@@ -315,9 +332,27 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     private val tickRunnable = object : Runnable {
         override fun run() {
+            restoreOverlayIfNeeded()
             if (!simulating) engine.tick(now())?.let { publish(it) }
             handler.postDelayed(this, TICK_MS)
         }
+    }
+
+    /**
+     * 화면이 켜져 있고 잠금이 풀려 있는데 팝업이 숨어 있으면 다시 보이게.
+     * (휴대폰에 따라 '잠금 풀림' 신호가 안 오는 경우가 있어서 5초마다 확인)
+     * 팝업 권한을 나중에 허용한 경우에도 여기서 팝업이 새로 생깁니다.
+     */
+    private fun restoreOverlayIfNeeded() {
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: false
+        if (!interactive || locked) return
+        if (screenLocked) {
+            screenLocked = false
+            updateNotification(state, force = true)
+        }
+        ensureOverlay()
+        overlay?.setVisible(true)
     }
 
     // ───────────────────────── 상태 반영 ─────────────────────────
@@ -557,7 +592,9 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        ContextCompat.registerReceiver(this, screenReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // '잠금 풀림'(USER_PRESENT)은 시스템 화면 앱이 보내는 신호라 NOT_EXPORTED로 등록하면 전달되지 않음.
+        // 세 신호 모두 시스템만 보낼 수 있는 보호된 신호라 EXPORTED여도 안전합니다.
+        ContextCompat.registerReceiver(this, screenReceiver, f, ContextCompat.RECEIVER_EXPORTED)
         receiverRegistered = true
     }
 
@@ -624,7 +661,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 val before = list.getOrNull(idx - 8) ?: list.getOrNull(idx + 8) ?: list.firstOrNull { it.id != d.id }
                 before
             }
-            val plan = origin?.let { SubwayPathFinder(repo).plan(it, dest) }
+            val plan = origin?.let { SubwayPathFinder(repo).plan(it, dest, prefs.routeMode) }
             if (plan != null && !plan.isArrived) {
                 val out = ArrayList<Station>()
                 out.add(plan.origin)

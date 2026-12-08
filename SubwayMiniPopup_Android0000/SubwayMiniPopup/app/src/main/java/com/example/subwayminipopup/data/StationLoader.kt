@@ -29,6 +29,7 @@ object StationLoader {
                     seq = o.getInt("seq"),
                     lat = o.getDouble("lat"),
                     lng = o.getDouble("lng"),
+                    mps = o.optDouble("mps", Station.DEFAULT_MPS),
                 )
             )
         }

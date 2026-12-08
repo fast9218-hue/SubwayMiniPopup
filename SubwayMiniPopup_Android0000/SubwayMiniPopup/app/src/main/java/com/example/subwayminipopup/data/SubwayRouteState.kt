@@ -19,6 +19,22 @@ enum class DestinationAlertLevel {
     val isUrgent: Boolean get() = this == ARRIVED || this == PASSED || this == WRONG_DIRECTION
 }
 
+/** 경로 고르는 방식 */
+enum class RouteMode(val label: String, val icon: String) {
+    FAST("빠른 길", "⚡"),
+    FEW_TRANSFERS("환승 적은 길", "🔁"),
+    FEW_STOPS("역 적은 길", "📍");
+
+    companion object {
+        fun from(name: String?): RouteMode = entries.firstOrNull { it.name == name } ?: FAST
+    }
+}
+
+/** 경로 후보 하나. 여러 방식이 같은 길을 고르면 [modes]에 함께 들어감 */
+data class RouteOption(val plan: RoutePlan, val modes: List<RouteMode>) {
+    val mode: RouteMode get() = modes.first()
+}
+
 /** 위치 한 번 (안드로이드 Location과 분리해서 로직을 순수하게 유지) */
 data class Fix(
     val lat: Double,

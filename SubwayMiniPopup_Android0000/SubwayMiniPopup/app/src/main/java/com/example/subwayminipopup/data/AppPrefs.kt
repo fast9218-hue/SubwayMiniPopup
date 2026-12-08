@@ -39,6 +39,10 @@ class AppPrefs(context: Context) {
         return added
     }
 
+    var routeMode: RouteMode
+        get() = RouteMode.from(sp.getString("route_mode", null))
+        set(v) = sp.edit().putString("route_mode", v.name).apply()
+
     var alertVibrate: Boolean
         get() = sp.getBoolean("alert_vibrate", true)
         set(v) = sp.edit().putBoolean("alert_vibrate", v).apply()

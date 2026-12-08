@@ -2,7 +2,9 @@ package com.example.subwayminipopup.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,6 +23,7 @@ import android.widget.TextView
 import com.example.subwayminipopup.data.AppPrefs
 import com.example.subwayminipopup.data.DestinationAlertLevel
 import com.example.subwayminipopup.data.LineFamily
+import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
 import kotlin.math.abs
 
@@ -58,11 +61,10 @@ class OverlayController(
     private val baseSp = HashMap<TextView, Float>()
     private val squareButtons = ArrayList<TextView>()
 
-    private val rootBg = GradientDrawable()
+    private val rootBg = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, BG_COLORS)
     private val badgeBg = GradientDrawable()
     private val currentBg = GradientDrawable()
-    private val trackBg = GradientDrawable()
-    private val fillBg = GradientDrawable()
+    private val destBg = GradientDrawable()
 
     private lateinit var tvBadge: TextView
     private lateinit var tvDot: TextView
@@ -76,9 +78,7 @@ class OverlayController(
     private lateinit var tvPrev: TextView
     private lateinit var tvCurrent: TextView
     private lateinit var tvNext: TextView
-    private lateinit var progressRow: LinearLayout
-    private lateinit var progressFill: View
-    private lateinit var progressRest: View
+    private lateinit var rail: RailView
     private lateinit var tvDest: TextView
     private lateinit var tvTransfer: TextView
     private lateinit var tvStatus: TextView
@@ -100,23 +100,22 @@ class OverlayController(
             background = rootBg
             elevation = dp(14f)
         }
-        rootBg.cornerRadius = dp(22f)
-        rootBg.setColor(BG)
-        rootBg.setStroke(dp(1f).toInt(), Color.parseColor("#33FFFFFF"))
+        rootBg.cornerRadius = dp(24f)
+        rootBg.setStroke(dp(1f).toInt(), Color.parseColor("#1FFFFFFF"))
 
         // ── 1행: 호선 배지 · 상태 점 · 방향 · 버튼들
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        tvBadge = text(13f, Color.WHITE, bold = true).apply {
+        tvBadge = text(14f, Color.WHITE, bold = true).apply {
             background = badgeBg
             contentDescription = "호선 선택"
             setOnClickListener { togglePicker() }
         }
         badgeBg.cornerRadius = dp(20f)
-        tvDot = text(11f, GREEN).apply { this.text = "●" }
-        tvDirection = text(13f, Color.parseColor("#CBD5E1")).apply {
+        tvDot = text(10f, GREEN).apply { this.text = "●" }
+        tvDirection = text(14f, Color.parseColor("#CBD5E1")).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -125,7 +124,7 @@ class OverlayController(
         btnCollapse = button("—", "접기/펼치기") { setCollapsed(!collapsed) }
         btnClose = button("✕", "전광판 끄기") { listener.onClose() }
         header.addView(tvBadge)
-        header.addView(tvDot, lp(marginStart = 6))
+        header.addView(tvDot, lp(marginStart = 8))
         header.addView(tvDirection, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginStart = dp(4f).toInt()
         })
@@ -141,14 +140,14 @@ class OverlayController(
             visibility = View.GONE
         }
         val picker = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val chips = listOf(AppPrefs.AUTO to ("자동" to "#475569")) +
+        val chips = listOf(AppPrefs.AUTO to ("자동" to "#3A4660")) +
             families.map { it.key to (it.label to it.colorHex) }
         for ((key, pair) in chips) {
             val (label, color) = pair
             val chip = text(14f, Color.WHITE, bold = true).apply {
                 this.text = label
                 val bg = GradientDrawable().apply {
-                    cornerRadius = dp(16f)
+                    cornerRadius = dp(18f)
                     setColor(Color.parseColor(color))
                 }
                 background = bg
@@ -168,18 +167,18 @@ class OverlayController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        tvPrev = text(13f, Color.parseColor("#7C8798")).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        tvPrev = text(14f, Color.parseColor("#7C8798")).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         val arrow1 = text(16f, Color.parseColor("#475569")).apply { this.text = "›" }
-        tvCurrent = text(20f, Color.WHITE, bold = true).apply {
+        tvCurrent = text(22f, Color.WHITE, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             background = currentBg
         }
-        currentBg.cornerRadius = dp(10f)
+        currentBg.cornerRadius = dp(12f)
         currentBg.setColor(Color.parseColor("#243044"))
         currentBg.setStroke(dp(1.5f).toInt(), Color.parseColor("#40FFFFFF"))
         val arrow2 = text(16f, Color.parseColor("#38BDF8"), bold = true).apply { this.text = "›" }
-        tvNext = text(15f, Color.parseColor("#7DD3FC"), bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        tvNext = text(16f, Color.parseColor("#7DD3FC"), bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         stationRow.addView(tvPrev, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f))
         stationRow.addView(arrow1, lp(marginStart = 3, marginEnd = 3))
         stationRow.addView(tvCurrent, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f))
@@ -188,30 +187,23 @@ class OverlayController(
         tvPrev.gravity = Gravity.END
         tvCurrent.gravity = Gravity.CENTER
         r.addView(stationRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(9f).toInt()
+            topMargin = dp(11f).toInt()
         })
 
-        // ── 진행 막대
-        progressRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = trackBg
-        }
-        trackBg.cornerRadius = dp(4f)
-        trackBg.setColor(Color.parseColor("#263042"))
-        fillBg.cornerRadius = dp(4f)
-        progressFill = View(context).apply { background = fillBg }
-        progressRest = View(context)
-        progressRow.addView(progressFill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0f))
-        progressRow.addView(progressRest, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 100f))
-        r.addView(progressRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6f).toInt()).apply {
+        // ── 진행 선: 노선 색으로 채워지고 흰 점이 지금 위치
+        rail = RailView(context)
+        r.addView(rail, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14f).toInt()).apply {
             topMargin = dp(9f).toInt()
         })
 
         // ── 목적지 / 환승 / 상태
-        tvDest = text(15f, Color.WHITE, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
-        tvTransfer = text(13f, Color.parseColor("#7DD3FC")).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
-        tvStatus = text(12f, Color.parseColor("#94A3B8")).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
-        r.addView(tvDest, lp(marginTop = 7))
+        tvDest = text(16f, Color.WHITE, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        destBg.cornerRadius = dp(12f)
+        tvTransfer = text(14f, Color.parseColor("#7DD3FC")).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        tvStatus = text(13f, Color.parseColor("#94A3B8")).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        r.addView(tvDest, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8f).toInt()
+        })
         r.addView(tvTransfer, lp(marginTop = 3))
         r.addView(tvStatus, lp(marginTop = 3))
 
@@ -241,7 +233,18 @@ class OverlayController(
     }
 
     fun setVisible(visible: Boolean) {
-        root?.visibility = if (visible) View.VISIBLE else View.GONE
+        val r = root ?: return
+        val v = if (visible) View.VISIBLE else View.GONE
+        if (r.visibility != v) r.visibility = v
+    }
+
+    /** 숨었거나 화면 가장자리에 걸린 팝업을 다시 보이게. [expand]면 접힌 것도 펼침 */
+    fun reveal(expand: Boolean) {
+        val r = root ?: return
+        r.visibility = View.VISIBLE
+        if (expand && collapsed) setCollapsed(false)
+        clampPosition()
+        runCatching { wm.updateViewLayout(r, params) }
     }
 
     /** 투명도·글자 크기 적용 (설정 화면에서 바꾸면 즉시 반영) */
@@ -250,17 +253,27 @@ class OverlayController(
         scale = prefs.popupScale
         r.alpha = prefs.popupAlpha / 100f
         for ((tv, sp) in baseSp) tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * scale)
-        val pad = dp(13f * scale.coerceAtMost(1.4f)).toInt()
-        r.setPadding(pad, (pad * 0.75f).toInt(), pad, (pad * 0.75f).toInt())
+        // 역 이름이 길면 '…'로 자르지 않고 칸에 맞게 글씨를 줄임 (예: 신대방삼거리, 동대문역사문화공원)
+        val spPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, context.resources.displayMetrics)
+        for (tv in listOf(tvPrev, tvCurrent, tvNext)) {
+            val maxPx = ((baseSp[tv] ?: 15f) * scale * spPx).toInt()
+            val minPx = (maxPx * 0.55f).toInt().coerceAtLeast(1)
+            if (maxPx > minPx) {
+                runCatching { tv.setAutoSizeTextTypeUniformWithConfiguration(minPx, maxPx, 1, TypedValue.COMPLEX_UNIT_PX) }
+            }
+        }
+        val pad = dp(14f * scale.coerceAtMost(1.4f)).toInt()
+        r.setPadding(pad, (pad * 0.85f).toInt(), pad, (pad * 0.9f).toInt())
         val side = dp(32f * scale).toInt()
         for (b in squareButtons) {
-            b.layoutParams = LinearLayout.LayoutParams(side, side)
+            b.layoutParams = LinearLayout.LayoutParams(side, side).apply { marginStart = dp(5f * scale.coerceAtMost(1.4f)).toInt() }
         }
         val chipPadH = dp(9f * scale).toInt()
         val chipPadV = dp(3f * scale).toInt()
         tvBadge.setPadding(chipPadH, chipPadV, chipPadH, chipPadV)
-        tvCurrent.setPadding(dp(8f * scale).toInt(), dp(4f * scale).toInt(), dp(8f * scale).toInt(), dp(4f * scale).toInt())
-        (progressRow.layoutParams as? LinearLayout.LayoutParams)?.height = dp(6f * scale.coerceAtMost(1.5f)).toInt()
+        tvCurrent.setPadding(dp(8f * scale).toInt(), dp(5f * scale).toInt(), dp(8f * scale).toInt(), dp(5f * scale).toInt())
+        (rail.layoutParams as? LinearLayout.LayoutParams)?.height = dp(14f * scale.coerceAtMost(1.6f)).toInt()
+        applyHeaderStyle()
         updateWidth()
         if (addNow) {
             clampPosition()
@@ -270,8 +283,8 @@ class OverlayController(
 
     private fun updateWidth() {
         val screenW = context.resources.displayMetrics.widthPixels
-        val target = if (collapsed) LinearLayout.LayoutParams.WRAP_CONTENT
-        else (dp(300f) * scale).toInt().coerceAtMost(screenW - dp(12f).toInt())
+        val base = if (collapsed) 240f else 300f
+        val target = (dp(base) * scale).toInt().coerceAtMost(screenW - dp(12f).toInt())
         params.width = target
     }
 
@@ -283,7 +296,16 @@ class OverlayController(
         if (root == null) return
         val lineColor = parseColor(s.lineColorHex, Color.parseColor("#475569"))
 
-        tvBadge.text = (if (s.shortLine.isEmpty()) "자동" else s.shortLine) + if (s.isLocked) " 🔒" else " ▾"
+        val badgeName = when {
+            s.shortLine.isEmpty() -> "자동"
+            collapsed -> StationRepository.familyShortLabel(s.shortLine)
+            else -> s.shortLine
+        }
+        tvBadge.text = badgeName + when {
+            s.isLocked -> " 🔒"
+            collapsed -> ""
+            else -> " ▾"
+        }
         badgeBg.setColor(lineColor)
         tvDot.setTextColor(
             when {
@@ -296,40 +318,54 @@ class OverlayController(
         btnTts.text = if (ttsOn) "🔊" else "🔇"
 
         val cur = s.currentStation
-        val remainText = s.remainingStops?.let { if (it > 0) " ›${it}역" else " 도착" } ?: ""
+        val curName = cur?.name ?: if (s.isOutOfRange) "역 밖" else "탐색 중"
+        val nextName = s.nextStation?.name ?: when {
+            cur == null -> ""
+            s.directionLabel.contains("확인") -> "?"
+            else -> "종점"
+        }
         tvDirection.text = if (collapsed) {
-            (cur?.cleanName ?: "탐색 중") + (s.destinationName?.let { " → $it$remainText" } ?: "")
+            curName + if (nextName.isNotEmpty()) " › $nextName" else ""
         } else {
             s.directionLabel + if (s.directionGuessed) " (추정)" else ""
         }
 
         tvPrev.text = s.prevStation?.name ?: "출발"
-        tvCurrent.text = cur?.name ?: if (s.isOutOfRange) "역 밖" else "탐색 중"
-        tvNext.text = s.nextStation?.name ?: when {
-            cur == null -> ""
-            s.directionLabel.contains("확인") -> "?"
-            else -> "종점"
-        }
-        currentBg.setStroke(dp(1.5f).toInt(), if (s.isPreviewMode) BLUE else lineColor)
+        tvCurrent.text = curName
+        tvNext.text = nextName
+        val pillColor = if (s.isPreviewMode) BLUE else lineColor
+        currentBg.setStroke(dp(1.5f).toInt(), pillColor)
+        currentBg.setColor(withAlpha(pillColor, 0x3A))
 
         val p = if (s.isPreviewMode) 0 else s.progressPercent
-        (progressFill.layoutParams as LinearLayout.LayoutParams).weight = p.toFloat()
-        (progressRest.layoutParams as LinearLayout.LayoutParams).weight = (100 - p).toFloat()
-        fillBg.setColor(lineColor)
-        progressRow.requestLayout()
+        rail.set(p / 100f, lineColor)
 
         // 목적지 줄
         val dest = s.destinationName
         val alertColor = alertColor(s.alertLevel)
         if (dest != null && !s.isPreviewMode) {
             tvDest.visibility = View.VISIBLE
-            tvDest.text = if (s.alertLevel == DestinationAlertLevel.NONE && s.remainingStops != null) {
+            tvDest.text = if (collapsed && s.alertLevel == DestinationAlertLevel.NONE && s.remainingStops != null) {
+                "🎯 $dest ${s.remainingStops}역" +
+                    (s.etaText?.let { " · $it 도착" } ?: "") +
+                    if (s.isEstimated) " (추정)" else ""
+            } else if (s.alertLevel == DestinationAlertLevel.NONE && s.remainingStops != null) {
                 "🎯 ${dest}까지 ${s.remainingStops}역" +
                     (s.remainingMinutes?.let { " · ${it}분" } ?: "") +
                     (s.etaText?.let { " · $it" } ?: "") +
                     if (s.isEstimated) " (추정)" else ""
             } else s.statusMessage
             tvDest.setTextColor(alertColor ?: Color.WHITE)
+            if (alertColor != null) {
+                destBg.setColor(withAlpha(alertColor, 0x2E))
+                tvDest.background = destBg
+                val h = dp(11f * scale.coerceAtMost(1.4f)).toInt()
+                val v = dp(8f * scale.coerceAtMost(1.4f)).toInt()
+                tvDest.setPadding(h, v, h, v)
+            } else {
+                tvDest.background = null
+                tvDest.setPadding(0, 0, 0, 0)
+            }
         } else {
             tvDest.visibility = View.GONE
         }
@@ -365,22 +401,21 @@ class OverlayController(
         tvStatus.visibility = if (statusText.isEmpty()) View.GONE else View.VISIBLE
 
         applyCollapsedVisibility()
-        if (System.currentTimeMillis() > flashUntil) rootBg.setColor(BG)
+        if (System.currentTimeMillis() > flashUntil) rootBg.colors = BG_COLORS
     }
 
     /** 알림 순간 배경을 깜빡여 눈에 띄게 */
     fun flash(level: DestinationAlertLevel) {
         val color = alertColor(level) ?: return
         val r = root ?: return
-        if (collapsed) setCollapsed(false)
         val dim = Color.argb(0xF2, Color.red(color) / 3, Color.green(color) / 3, Color.blue(color) / 3)
         flashUntil = System.currentTimeMillis() + 2600
         handler.removeCallbacksAndMessages(FLASH_TOKEN)
         for (i in 0 until 6) {
-            handler.postAtTime({ rootBg.setColor(if (i % 2 == 0) dim else BG); r.invalidate() }, FLASH_TOKEN,
+            handler.postAtTime({ if (i % 2 == 0) rootBg.setColor(dim) else rootBg.colors = BG_COLORS; r.invalidate() }, FLASH_TOKEN,
                 android.os.SystemClock.uptimeMillis() + i * 420L)
         }
-        handler.postAtTime({ rootBg.setColor(BG); r.invalidate() }, FLASH_TOKEN, android.os.SystemClock.uptimeMillis() + 2600L)
+        handler.postAtTime({ rootBg.colors = BG_COLORS; r.invalidate() }, FLASH_TOKEN, android.os.SystemClock.uptimeMillis() + 2600L)
     }
 
     private fun alertColor(level: DestinationAlertLevel): Int? = when (level) {
@@ -404,17 +439,34 @@ class OverlayController(
         }
     }
 
+    /**
+     * 최소창: 1행 "현재역 › 다음역", 2행 진행 막대, 3행 목적지 도착 줄(목적지가 있을 때)
+     * 펼친 창: 전체 표시
+     */
     private fun applyCollapsedVisibility() {
         val full = !collapsed
         stationRow.visibility = if (full) View.VISIBLE else View.GONE
-        progressRow.visibility = if (full) View.VISIBLE else View.GONE
+        rail.visibility = View.VISIBLE
         btnTts.visibility = if (full) View.VISIBLE else View.GONE
         btnReverse.visibility = if (full) View.VISIBLE else View.GONE
         tvDot.visibility = if (full) View.VISIBLE else View.GONE
         if (!full) {
-            tvDest.visibility = View.GONE
             tvTransfer.visibility = View.GONE
             tvStatus.visibility = View.GONE
+        }
+        applyHeaderStyle()
+    }
+
+    /** 최소창에서는 1행 역 이름을 크고 굵게 */
+    private fun applyHeaderStyle() {
+        if (collapsed) {
+            tvDirection.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f * scale)
+            tvDirection.typeface = Typeface.DEFAULT_BOLD
+            tvDirection.setTextColor(Color.WHITE)
+        } else {
+            tvDirection.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f * scale)
+            tvDirection.typeface = Typeface.DEFAULT
+            tvDirection.setTextColor(Color.parseColor("#CBD5E1"))
         }
     }
 
@@ -496,10 +548,14 @@ class OverlayController(
     }
 
     private fun button(label: String, desc: String, onClick: () -> Unit): TextView =
-        text(15f, Color.parseColor("#94A3B8"), bold = true).apply {
+        text(15f, Color.parseColor("#CBD5E1"), bold = true).apply {
             text = label
             gravity = Gravity.CENTER
             contentDescription = desc
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#17FFFFFF"))
+            }
             setOnClickListener { onClick() }
             squareButtons.add(this)
         }
@@ -513,6 +569,47 @@ class OverlayController(
 
     private fun dp(v: Float): Float = v * density
 
+    private fun withAlpha(color: Int, alpha: Int): Int = (color and 0x00FFFFFF) or (alpha shl 24)
+
+    /** 진행 선: 회색 선 위로 노선 색이 차오르고, 흰 점(노선 색 테두리)이 지금 위치 */
+    private inner class RailView(ctx: Context) : View(ctx) {
+        private var progress = 0f
+        private var color = Color.parseColor("#475569")
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun set(p: Float, c: Int) {
+            val np = p.coerceIn(0f, 1f)
+            if (np != progress || c != color) {
+                progress = np
+                color = c
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val y = h / 2
+            val r = h / 2
+            val x0 = r
+            val x1 = w - r
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeWidth = h * 0.3f
+            paint.color = TRACK
+            canvas.drawLine(x0, y, x1, y, paint)
+            val px = x0 + (x1 - x0) * progress
+            paint.color = color
+            if (px > x0) canvas.drawLine(x0, y, px, y, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = withAlpha(color, 0x73)
+            canvas.drawCircle(px, y, r, paint)
+            paint.color = Color.WHITE
+            canvas.drawCircle(px, y, r * 0.55f, paint)
+        }
+    }
+
     private fun parseColor(hex: String, fallback: Int): Int = try {
         Color.parseColor(hex)
     } catch (_: IllegalArgumentException) {
@@ -520,7 +617,8 @@ class OverlayController(
     }
 
     companion object {
-        private val BG = Color.parseColor("#F2101520")
+        private val BG_COLORS = intArrayOf(Color.parseColor("#F5161E33"), Color.parseColor("#F50C1220"))
+        private val TRACK = Color.parseColor("#2A3550")
         private val GREEN = Color.parseColor("#4ADE80")
         private val AMBER = Color.parseColor("#FBBF24")
         private val BLUE = Color.parseColor("#60A5FA")

@@ -2,7 +2,9 @@ package com.example.subwayminipopup.location
 
 import com.example.subwayminipopup.data.DestinationAlertLevel
 import com.example.subwayminipopup.data.Fix
+import com.example.subwayminipopup.data.RouteMode
 import com.example.subwayminipopup.data.RoutePlan
+import com.example.subwayminipopup.data.RouteSegment
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
@@ -11,6 +13,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * 위치 → 현재역/다음역/목적지 알림 상태 계산기.
@@ -36,6 +39,19 @@ class SubwayRouteEngine(private val repo: StationRepository) {
     /** 목적지/환승역 몇 정거장 전에 알릴지 (1~3) */
     var alertStopsBefore: Int = 1
         set(value) { field = value.coerceIn(1, 3) }
+
+    /** 경로 고르는 방식 (빠른 길 / 환승 적은 길 / 역 적은 길) */
+    var routeMode: RouteMode = RouteMode.FAST
+        private set
+
+    fun setRouteMode(mode: RouteMode, nowMs: Long): SubwayRouteState? {
+        if (mode != routeMode) {
+            routeMode = mode
+            resetDestinationTracking()
+            if (directionSource == DirectionSource.ROUTE_GUESS) resetDirection()
+        }
+        return recompute(nowMs)
+    }
 
     /** 잠금 호선이 자동으로 바뀌었을 때 (null = 자동 감지로 풀림) */
     var onLockChanged: ((String?) -> Unit)? = null
@@ -144,8 +160,11 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             }
         }
 
-        val (best, bestDist) = selectBest(candidates)
-        if (bestDist > OUT_OF_RANGE_M) {
+        // 지금 노선의 역과 역 사이를 달리는 중이면, 옆으로 나란히 지나가는 다른 노선 역에 붙지 않음
+        // (GTX-A 성남~구성 아래로 수인분당선, 공항철도 영종대교처럼 역 사이가 긴 구간 포함)
+        val onSegment = onActiveSegment(fix)
+        val (best, bestDist) = (if (onSegment) nearestOnLine(fix, confirmed!!.line) else null) ?: selectBest(candidates)
+        if (bestDist > OUT_OF_RANGE_M && !onSegment) {
             val km = String.format(Locale.KOREA, "%.1fkm", bestDist / 1000.0)
             val st = SubwayRouteState(
                 line = best.line, shortLine = best.shortLine, lineColorHex = best.colorHex,
@@ -160,8 +179,19 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             return st
         }
 
-        val accuracyOk = fix.accuracyM == null || fix.accuracyM <= MAX_CONFIRM_ACCURACY_M
-        if (isNewFix && bestDist <= ARRIVAL_RADIUS_M && accuracyOk) updateConfirmed(best)
+        if (isNewFix) {
+            if (canConfirm(fix, best, bestDist)) {
+                val c = confirmed
+                when {
+                    c == null || c.id == best.id || c.cleanName == best.cleanName -> updateConfirmed(best, nowMs)
+                    // 새 역은 위치 두 번 연속으로 확인되면 확정 (한 번 튄 위치로 역이 바뀌지 않게)
+                    pendingStationId == best.id -> updateConfirmed(best, nowMs)
+                    else -> pendingStationId = best.id
+                }
+            } else {
+                pendingStationId = null
+            }
+        }
 
         val current = confirmed ?: best
 
@@ -177,6 +207,11 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 }
             }
         }
+        if (repo.isOneWay(current.line) && direction != 1) {
+            // 6호선 응암순환은 한 방향으로만 다님
+            direction = 1
+            directionSource = DirectionSource.STATIONS
+        }
         if (direction == 0) guessDirectionFromRoute(current)
 
         val next = if (direction != 0) repo.neighbor(current, direction) else null
@@ -187,9 +222,14 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         val frac = if (next != null && distToCurrent > AT_STATION_M) projectFraction(fix, current, next) else 0.0
         if (isNewFix) lastProgressFrac = frac
 
+        // '이 역에 있다'는 확실할 때만 (역 사이 애매한 위치·부정확한 위치로 도착/환승 판정 안 함)
+        val atStation = current.id == confirmed?.id && canConfirm(fix, current, distToCurrent)
+        // '내리세요'는 열차가 서는 중일 때만 (지하에서 위치가 앞으로 튀는 경우 방지)
+        val settled = fix.speedMps?.let { it < ARRIVE_MAX_SPEED_MPS } ?: (distToCurrent <= AT_STATION_M)
         val st = buildState(
             current = current, prev = prev, next = next, progressFrac = frac,
             distToCurrent = distToCurrent, nowMs = nowMs, isNewFix = isNewFix, estimated = false,
+            atStation = atStation, canArrive = atStation && settled,
         )
         if (isNewFix) lastRealState = st
         return st
@@ -214,10 +254,12 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         // 마지막 실제 위치에서 경과 시간만큼 열차가 진행했다고 가정
         var secs = ageMs / 1000.0
         var c: Station = cur
-        var n: Station? = repo.neighbor(c, direction)
+        var d = direction
+        var nx: Pair<Station, Int>? = repo.step(c, d)
         var t = lastProgressFrac
         var passed = 0
-        while (n != null) {
+        while (nx != null) {
+            val n = nx.first
             val edge = SubwayPathFinder.rideSeconds(c, n).toDouble()
             val left = (1.0 - t) * edge
             if (secs < left || passed >= MAX_ESTIMATE_STATIONS) {
@@ -226,15 +268,18 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             }
             secs -= left
             c = n
-            n = repo.neighbor(c, direction)
+            d = nx.second
+            nx = repo.step(c, d)
             t = 0.0
             passed++
         }
-        val prev = repo.neighbor(c, -direction)
+        val n = nx?.first
+        val prev = repo.neighbor(c, -d)
         val st = buildState(
             current = c, prev = prev, next = n, progressFrac = t,
             distToCurrent = if (t <= 0.0) 0.0 else Double.MAX_VALUE,
-            nowMs = nowMs, isNewFix = false, estimated = passed > 0,
+            nowMs = nowMs, isNewFix = false, estimated = passed > 0, dir = d,
+            atStation = t <= 0.0, canArrive = t <= 0.0,
         )
         val msg = if (st.alertLevel == DestinationAlertLevel.NONE && passed == 0) "📡 신호 약함 · ${st.statusMessage}" else st.statusMessage
         return st.copy(isSignalWeak = true, statusMessage = msg)
@@ -251,10 +296,16 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         nowMs: Long,
         isNewFix: Boolean,
         estimated: Boolean,
+        /** 현재역 노선 기준 진행 방향 (추정 중 노선 끝을 넘어가면 바뀔 수 있음) */
+        dir: Int = direction,
+        /** 확실히 이 역에 있음 */
+        atStation: Boolean,
+        /** 목적지 '도착! 내리세요'를 띄워도 됨 */
+        canArrive: Boolean,
     ): SubwayRouteState {
-        val atCurrent = distToCurrent <= ARRIVAL_RADIUS_M
+        val atCurrent = atStation
         val progress = (progressFrac * 100).roundToInt().coerceIn(0, 99)
-        val dirLabel = repo.directionLabel(current.line, direction).let {
+        val dirLabel = repo.directionLabel(current.line, dir).let {
             if (it.isEmpty()) "방향 확인 중 (⇄로 직접 지정)" else it
         }
 
@@ -271,7 +322,18 @@ class SubwayRouteEngine(private val repo: StationRepository) {
 
         val dest = destinationName
         if (dest != null) {
-            plan = pathFinder.plan(current, dest)
+            plan = pathFinder.plan(current, dest, routeMode)
+            // 추천 경로가 '되돌아가라'인데, 지금 방향 그대로 가도 크게 손해가 아니면 그 길로 다시 안내
+            if (plan != null && !estimated && next != null) {
+                followCurrentDirection(current, next, dest, plan)?.let { plan = it }
+            }
+            // 같은 선로를 쓰는 갈래(5호선 마천행/하남행, 1호선 경인/경부)는 경로에 맞는 쪽 열차를 탔다고 보고 그 항목을 따라감
+            val first = plan?.takeIf { isNewFix && !estimated && !it.startsWithTransfer }?.segments?.firstOrNull()
+            if (first != null && first.line != current.line && first.shortLine == current.shortLine &&
+                first.from.cleanName == current.cleanName
+            ) {
+                activeLine = first.line
+            }
         }
         if (dest != null && plan != null) {
             val remaining = plan.totalStops
@@ -282,7 +344,10 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 val c = confirmed
                 val before = lastRemainingStation
                 if (c != null && c.id != before?.id) {
-                    if (before != null && before.line == c.line && destinationBetween(before, c, dest)) {
+                    // 목적지에 있다가 '왔던 쪽으로' 되돌아간 건(위치 튐) 지나친 게 아님 — 계속 같은 방향으로 갔을 때만
+                    val leftForward = before?.cleanName != dest || directionBeforeMove == 0 ||
+                        repo.directionBetween(before, c) == directionBeforeMove
+                    if (before != null && before.line == c.line && destinationBetween(before, c, dest) && leftForward) {
                         passedDestination = true
                     } else if ((lastRemaining ?: Int.MAX_VALUE) > remaining) {
                         passedDestination = false
@@ -300,7 +365,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 tStation = current.cleanName
                 tLine = toSeg.shortLine
                 tBound = toSeg.boundLabel
-                tDoor = FastTransferGuide.fastDoor(current.name, current.shortLine, direction, toSeg.shortLine)
+                tDoor = FastTransferGuide.fastDoor(current.name, current.shortLine, dir, toSeg.shortLine)
                 stopsToTransfer = 0
             } else if (plan.segments.size >= 2) {
                 val s0 = plan.segments[0]
@@ -309,7 +374,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 tLine = s1.shortLine
                 tBound = s1.boundLabel
                 tDoor = FastTransferGuide.fastDoor(
-                    s0.to.name, s0.shortLine, repo.directionBetween(s0.stations[0], s0.stations[1]), s1.shortLine,
+                    s0.to.name, s0.shortLine, repo.travelDirection(s0.stations[s0.stations.size - 2], s0.to, 1), s1.shortLine,
                 )
                 stopsToTransfer = s0.stops
             }
@@ -320,13 +385,13 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 // 이미 새 노선으로 전환됨 → "지금 이 노선, 이 방향 열차로 갈아타세요"
                 tStation = current.cleanName
                 tLine = current.shortLine
-                tBound = repo.directionLabel(current.line, direction).ifEmpty { null }
+                tBound = repo.directionLabel(current.line, dir).ifEmpty { null }
                 tDoor = null
                 stopsToTransfer = 0
             }
 
             alert = when {
-                plan.isArrived && atCurrent && !estimated -> DestinationAlertLevel.ARRIVED
+                plan.isArrived && canArrive && !estimated -> DestinationAlertLevel.ARRIVED
                 plan.isArrived -> DestinationAlertLevel.APPROACHING
                 passedDestination -> DestinationAlertLevel.PASSED
                 wrongWay -> DestinationAlertLevel.WRONG_DIRECTION
@@ -438,7 +503,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         activeLine = toSeg.line
         confirmed = newStation
         prevConfirmed = null
-        direction = repo.directionBetween(toSeg.stations[0], toSeg.stations[1])
+        direction = repo.directionAlong(toSeg.stations[0], toSeg.stations[1])
         directionSource = if (direction != 0) DirectionSource.ROUTE_GUESS else DirectionSource.NONE
         lastRemaining = null
         lastRemainingStation = null
@@ -447,16 +512,55 @@ class SubwayRouteEngine(private val repo: StationRepository) {
     /** a → b (같은 노선)로 이동하는 사이에 목적지 역이 있었는지 (a 포함, b 제외) */
     private fun destinationBetween(a: Station, b: Station, dest: String): Boolean {
         if (a.cleanName == dest) return true
-        val d = repo.directionBetween(a, b)
+        var d = repo.directionBetween(a, b)
         if (d == 0) return false
         var s = a
         repeat(MAX_SKIP_CHECK) {
-            val n = repo.neighbor(s, d) ?: return false
+            val (n, nd) = repo.step(s, d) ?: return false
             if (n.id == b.id) return false
             if (n.cleanName == dest) return true
             s = n
+            d = nd
         }
         return false
+    }
+
+    /**
+     * 사용자가 추천과 다른 길로 가는 중일 때(예: 주안에서 환승 안 하고 석남까지 계속 감)
+     * '반대 방향'이라고 잘못 경고하지 않도록, 지금 방향으로 계속 가는 경로가
+     * 추천 경로보다 [FOLLOW_TOLERANCE_SEC] 이내로만 느리면 그 경로를 씁니다.
+     * 환승하라는 안내(환승역에 서 있음)는 건드리지 않습니다.
+     */
+    private fun followCurrentDirection(current: Station, next: Station, dest: String, best: RoutePlan): RoutePlan? {
+        if (best.isArrived || best.startsWithTransfer) return null
+        if (direction == 0 || directionSource == DirectionSource.ROUTE_GUESS || directionSource == DirectionSource.NONE) return null
+        val first = best.segments.firstOrNull() ?: return null
+        if (first.line != current.line) return null
+        val routeDir = repo.directionAlong(first.stations[0], first.stations[1])
+        if (routeDir == 0 || routeDir == direction) return null // 이미 지금 방향이 추천 경로
+        val fromNext = pathFinder.plan(next, dest, routeMode) ?: return null
+        val fs = fromNext.segments.firstOrNull()
+        // 다음 역에서 다시 되돌아오는 경로면 의미 없음
+        if (fs != null && fs.line == current.line && fs.stations.getOrNull(1)?.id == current.id) return null
+        // 1호선 공용 구간처럼 노선 항목만 바뀌는 애매한 경우는 손대지 않음
+        if (fs != null && fs.line != current.line && !fromNext.startsWithTransfer) return null
+        val legSec = SubwayPathFinder.rideSeconds(current, next)
+        if (fromNext.totalSeconds + legSec > best.totalSeconds + FOLLOW_TOLERANCE_SEC) return null
+
+        val leg = RouteSegment(
+            line = current.line,
+            shortLine = current.shortLine,
+            colorHex = current.colorHex,
+            stations = listOf(current, next),
+            boundLabel = repo.directionLabel(current.line, direction),
+            seconds = legSec,
+        )
+        val segments = if (fs != null && fs.line == current.line && !fromNext.startsWithTransfer) {
+            listOf(fs.copy(stations = listOf(current) + fs.stations, seconds = fs.seconds + legSec)) + fromNext.segments.drop(1)
+        } else {
+            listOf(leg) + fromNext.segments
+        }
+        return RoutePlan(current, segments, fromNext.totalSeconds + legSec, startsWithTransfer = false)
     }
 
     private fun isWrongDirection(current: Station, plan: RoutePlan): Boolean {
@@ -464,7 +568,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         if (plan.startsWithTransfer) return false
         val seg = plan.segments.firstOrNull() ?: return false
         if (seg.line != current.line) return false
-        val routeDir = repo.directionBetween(seg.stations[0], seg.stations[1])
+        val routeDir = repo.directionAlong(seg.stations[0], seg.stations[1])
         if (routeDir == 0 || routeDir == direction) return false
         if (repo.isCircular(current.line)) {
             // 순환선은 반대로 돌아도 크게 손해가 아니면 경고하지 않음
@@ -477,38 +581,67 @@ class SubwayRouteEngine(private val repo: StationRepository) {
 
     private fun guessDirectionFromRoute(current: Station) {
         val dest = destinationName ?: return
-        val p = pathFinder.plan(current, dest) ?: return
+        val p = pathFinder.plan(current, dest, routeMode) ?: return
         if (p.startsWithTransfer) return
         val seg = p.segments.firstOrNull() ?: return
         if (seg.line != current.line) return
-        val d = repo.directionBetween(seg.stations[0], seg.stations[1])
+        val d = repo.directionAlong(seg.stations[0], seg.stations[1])
         if (d != 0) {
             direction = d
             directionSource = DirectionSource.ROUTE_GUESS
         }
     }
 
-    private fun updateConfirmed(st: Station) {
+    /** 마지막으로 역이 바뀌기 직전의 진행 방향 */
+    private var directionBeforeMove = 0
+    /** 한 번 확인된 새 역 (두 번째 확인을 기다리는 중) */
+    private var pendingStationId: String? = null
+    /** 지금 확정역을 확정한 시각 */
+    private var confirmedAtMs = 0L
+    /** 위치 튐으로 보고 방향을 지킨 적이 있음 (연달아 두 번은 안 지킴) */
+    private var reversalGuarded = false
+
+    private fun updateConfirmed(st: Station, nowMs: Long) {
         val old = confirmed
+        pendingStationId = null
+        if (old?.id != st.id) directionBeforeMove = direction
         if (old == null) {
             confirmed = st
+            confirmedAtMs = nowMs
             activeLine = st.line
             return
         }
         if (old.id == st.id) return
         if (transferHoldStation != null && st.cleanName != transferHoldStation) transferHoldStation = null
+        val justConfirmed = nowMs - confirmedAtMs < REVERSAL_MIN_MS
+        confirmedAtMs = nowMs
         if (old.line == st.line) {
             val d = repo.directionBetween(old, st)
-            if (d != 0) {
+            if (d != 0 && d == -direction && directionSource == DirectionSource.STATIONS && justConfirmed &&
+                !reversalGuarded && !repo.isCircular(st.line)
+            ) {
+                // 방금 앞 역으로 확정됐다가 곧바로 뒤로 돌아옴 → 열차가 거꾸로 간 게 아니라 위치가 튄 것.
+                // 진행 방향은 그대로 두고 역만 바로잡음 (한 번 더 뒤로 가면 그땐 진짜 방향 전환으로 봄)
+                reversalGuarded = true
+                prevConfirmed = null
+            } else if (d != 0) {
+                if (d == direction) reversalGuarded = false
                 direction = d
                 directionSource = DirectionSource.STATIONS
                 prevConfirmed = old
             }
         } else {
-            // 노선이 바뀜: 같은 이름 역이 새 노선에 있으면 그 역 기준으로 방향 계산 (1호선 공용 구간 등)
+            // 노선 항목이 바뀜
+            // ① 같은 열차로 이어지는 곳(6호선 응암↔응암순환)이면 그대로 진행 방향 계산
+            val through = repo.travelDirection(old, st)
+            // ② 같은 이름 역이 새 노선에 있으면 그 역 기준으로 방향 계산 (1호선 공용 구간 등)
             val counterpart = repo.lineStations(st.line).firstOrNull { it.cleanName == old.cleanName }
             val d = if (counterpart != null && counterpart.id != st.id) repo.directionBetween(counterpart, st) else 0
-            if (d != 0) {
+            if (through != 0) {
+                direction = through
+                directionSource = DirectionSource.STATIONS
+                prevConfirmed = old
+            } else if (d != 0) {
                 direction = d
                 directionSource = DirectionSource.STATIONS
                 prevConfirmed = counterpart
@@ -521,11 +654,59 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         activeLine = st.line
     }
 
+    private fun nearestOnLine(fix: Fix, line: String): Pair<Station, Double>? =
+        repo.lineStations(line)
+            .map { it to StationRepository.haversineMeters(fix.lat, fix.lng, it.lat, it.lng) }
+            .minByOrNull { it.second }
+
+    /**
+     * 이 위치로 [st] 역에 '도착/통과'했다고 확정해도 되는지.
+     * - 역 간격에 맞춘 반경(150~400m) 안이어야 하고, 위치 정확도가 나쁘면 그만큼 더 가까워야 함
+     * - 옆 역과 헷갈릴 만한 위치(역 사이 중간쯤)면 보류
+     * 지하에서 위치가 앞 역 쪽으로 수백 m 튀어 '도착! 내리세요'가 한 정거장 일찍 뜨던 문제 방지
+     */
+    private fun canConfirm(fix: Fix, st: Station, dist: Double): Boolean {
+        val acc = (fix.accuracyM ?: DEFAULT_ACCURACY_M).toDouble()
+        val around = listOfNotNull(repo.neighbor(st, 1), repo.neighbor(st, -1))
+        val spacing = around.minOfOrNull { StationRepository.distance(st, it) } ?: LONE_SPACING_M
+        val radius = (spacing * 0.45).coerceIn(MIN_CONFIRM_RADIUS_M, ARRIVAL_RADIUS_M)
+        if (dist + acc * 0.5 > radius) return false
+        if (acc > spacing * 0.6) return false
+        val other = around.minOfOrNull { StationRepository.haversineMeters(fix.lat, fix.lng, it.lat, it.lng) } ?: return true
+        return dist <= other * 0.6
+    }
+
+    /** 확정역 → 다음 역 선분에서 [SEGMENT_CORRIDOR_M] 안쪽을 움직이는 중인지 */
+    private fun onActiveSegment(fix: Fix): Boolean {
+        val c = confirmed ?: return false
+        if (direction == 0) return false
+        if ((fix.speedMps ?: 0f) < 3f) return false
+        if (lockedFamily != null && c.shortLine != lockedFamily) return false
+        val n = repo.neighbor(c, direction) ?: return false
+        if (StationRepository.haversineMeters(fix.lat, fix.lng, c.lat, c.lng) <= ARRIVAL_RADIUS_M) return false
+        if (StationRepository.haversineMeters(fix.lat, fix.lng, n.lat, n.lng) <= ARRIVAL_RADIUS_M) return false
+        return distanceToSegmentM(fix, c, n) <= SEGMENT_CORRIDOR_M
+    }
+
+    private fun distanceToSegmentM(fix: Fix, a: Station, b: Station): Double {
+        val k = cos(Math.toRadians(a.lat))
+        val bx = (b.lng - a.lng) * k
+        val by = b.lat - a.lat
+        val px = (fix.lng - a.lng) * k
+        val py = fix.lat - a.lat
+        val len2 = bx * bx + by * by
+        val t = if (len2 <= 0.0) 0.0 else ((px * bx + py * by) / len2).coerceIn(0.0, 1.0)
+        val dx = px - t * bx
+        val dy = py - t * by
+        return sqrt(dx * dx + dy * dy) * METERS_PER_DEGREE
+    }
+
     private fun selectBest(cands: List<Pair<Station, Double>>): Pair<Station, Double> {
         val active = activeLine
         if (active != null) {
-            cands.firstOrNull { (it.first.line == active || it.first.shortLine == active) && it.second <= CORRIDOR_M }
-                ?.let { return it }
+            // 같은 계열이 겹치는 역(2호선 성수, 5호선 강동 등)에서는 지금 타고 있는 노선 항목을 먼저
+            cands.firstOrNull { it.first.line == active && it.second <= CORRIDOR_M }?.let { return it }
+            cands.firstOrNull { it.first.shortLine == active && it.second <= CORRIDOR_M }?.let { return it }
         }
         return cands.first()
     }
@@ -568,7 +749,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         val before = stationAtOffset(cur, dir, offset - 1).takeIf { it.id != target.id }
         val after = stationAtOffset(cur, dir, offset + 1).takeIf { it.id != target.id }
         val dest = destinationName
-        val fromHere = dest?.let { pathFinder.plan(target, it) }
+        val fromHere = dest?.let { pathFinder.plan(target, it, routeMode) }
         val sign = if (offset > 0) "+" else ""
         val extra = fromHere?.let { p ->
             if (p.isArrived) " · 목적지" else " · 여기서 ${dest}까지 ${p.totalStops}역"
@@ -601,6 +782,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
     }
 
     private fun resetDestinationTracking() {
+        pendingStationId = null
         lastRemaining = null
         lastRemainingStation = null
         passedDestination = false
@@ -615,16 +797,29 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         const val AT_STATION_M = 120.0
         /** 진행 중인 노선을 우선 유지하는 반경 */
         const val CORRIDOR_M = 600.0
+        /** 역과 역 사이를 달리는 중으로 보는 선분 폭 */
+        const val SEGMENT_CORRIDOR_M = 350.0
+        private const val METERS_PER_DEGREE = 111_320.0
         /** 고정 호선에서 이만큼 멀어지면 자동 해제 후보 */
         const val UNLOCK_FAR_M = 900.0
         const val OUT_OF_RANGE_M = 3000.0
-        /** 이보다 부정확한 위치로는 역을 확정하지 않음 */
-        const val MAX_CONFIRM_ACCURACY_M = 800f
+        /** 역 확정 반경의 최소값 (역 간격이 좁은 곳) */
+        const val MIN_CONFIRM_RADIUS_M = 150.0
+        /** 정확도 정보가 없는 위치는 이 정도로 봄 */
+        private const val DEFAULT_ACCURACY_M = 30f
+        /** 옆 역이 없을 때(종점 1개짜리 등) 역 간격 대신 쓰는 값 */
+        private const val LONE_SPACING_M = 1500.0
+        /** 이보다 빠르면 아직 달리는 중이라 '도착! 내리세요'를 미룸 (약 22km/h) */
+        const val ARRIVE_MAX_SPEED_MPS = 6f
+        /** 역 확정 후 이 시간 안에 바로 뒤 역으로 돌아오면 위치 튐으로 봄 (열차가 이렇게 빨리 되돌아갈 수 없음) */
+        const val REVERSAL_MIN_MS = 90_000L
         /** 이 시간 동안 위치가 없으면 신호 약함 */
         const val STALE_MS = 25_000L
         /** 신호 없이 추정하는 최대 시간 / 역 수 */
         const val MAX_ESTIMATE_MS = 12 * 60_000L
         const val MAX_ESTIMATE_STATIONS = 3
         private const val MAX_SKIP_CHECK = 8
+        /** 지금 방향으로 계속 가는 길이 이만큼까지 느려도 그 길로 안내 (10분) */
+        const val FOLLOW_TOLERANCE_SEC = 600
     }
 }

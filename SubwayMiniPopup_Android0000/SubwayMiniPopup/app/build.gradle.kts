@@ -8,13 +8,24 @@ android {
     namespace = "com.example.subwayminipopup"
     compileSdk = 35
 
+    signingConfigs {
+        // 깃허브 자동 빌드마다 서명이 바뀌지 않도록 고정 키 사용
+        // → 다음 업데이트부터는 앱을 지우지 않고 덮어 설치할 수 있습니다
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         // 원본과 같은 패키지 → 기존 앱 위에 업데이트 설치되고 설정·즐겨찾기가 유지됩니다
         applicationId = "com.example.subwayminipopup"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 6
+        versionName = "2.4"
     }
 
     buildTypes {

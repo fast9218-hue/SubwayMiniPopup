@@ -36,12 +36,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -75,6 +71,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.subwayminipopup.data.AppPrefs
+import com.example.subwayminipopup.data.RouteMode
+import com.example.subwayminipopup.data.RouteOption
 import com.example.subwayminipopup.data.RoutePlan
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationGroup
@@ -89,6 +87,15 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.ui.text.style.TextOverflow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** 권한 상태 한 번에 읽기 */
 data class PermState(
@@ -177,6 +184,7 @@ fun HomeScreen(fontScale: Float, onFontScaleChange: (Float) -> Unit) {
     var favorites by remember { mutableStateOf(prefs.favorites) }
     var recents by remember { mutableStateOf(prefs.recents) }
     var query by remember { mutableStateOf("") }
+    var routeMode by remember { mutableStateOf(prefs.routeMode) }
     var stopsBefore by remember { mutableIntStateOf(prefs.alertStopsBefore) }
     var headsUp by remember { mutableStateOf(prefs.alertHeadsUp) }
     var vibrate by remember { mutableStateOf(prefs.alertVibrate) }
@@ -202,11 +210,12 @@ fun HomeScreen(fontScale: Float, onFontScaleChange: (Float) -> Unit) {
     val lockKey = selectedLine.takeIf { it != AppPrefs.AUTO }
     val origin: Pair<Station, Double>? = live?.currentStation?.let { it to live.distanceMeters.toDouble() }
         ?: myPos?.let { (lat, lng) -> repo.nearest(lat, lng, lockKey, 1).firstOrNull() }
-    val plan: RoutePlan? = remember(origin?.first?.id, destination) {
+    val routeOptions: List<RouteOption> = remember(origin?.first?.id, destination) {
         val o = origin?.first
         val d = destination
-        if (o != null && d != null) pathFinder.plan(o, d) else null
+        if (o != null && d != null) pathFinder.options(o, d) else emptyList()
     }
+    val plan: RoutePlan? = (routeOptions.firstOrNull { routeMode in it.modes } ?: routeOptions.firstOrNull())?.plan
 
     // ── 동작
     fun startBoard(sim: Boolean) {
@@ -256,126 +265,166 @@ fun HomeScreen(fontScale: Float, onFontScaleChange: (Float) -> Unit) {
 
     fun alertsChanged() = SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_ALERTS)
 
-    Scaffold(
-        containerColor = SubwayPalette.Navy,
-        snackbarHost = { SnackbarHost(snackbar) },
-    ) { pad ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().imePadding(),
-            contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp,
-                top = pad.calculateTopPadding() + 12.dp,
-                bottom = pad.calculateBottomPadding() + 32.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item { Header(running, simulating) }
-            if (!perms.coreReady) {
-                item {
-                    PermissionsCard(perms, ::requestCore, ctx)
+    fun chooseRouteMode(mode: RouteMode) {
+        routeMode = mode
+        prefs.routeMode = mode
+        SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_ROUTE_MODE)
+        toast("‘${mode.label}’로 안내할게요.")
+    }
+
+    fun showPopup() {
+        if (perms.overlay) {
+            SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SHOW_POPUP)
+            toast("팝업을 다시 띄웠어요.")
+        } else {
+            toast("‘다른 앱 위에 표시’를 허용해야 팝업이 떠요.")
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(SubwayPalette.Background)) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(snackbar) },
+        ) { pad ->
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().imePadding(),
+                contentPadding = PaddingValues(
+                    start = 16.dp, end = 16.dp,
+                    top = pad.calculateTopPadding() + 12.dp,
+                    bottom = pad.calculateBottomPadding() + 32.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                item { Header(running, simulating) }
+                if (!perms.coreReady) {
+                    item { PermissionsCard(perms, ::requestCore, ctx) }
                 }
-            }
-            item {
-                ControlCard(
-                    running = running, simulating = simulating, live = live, destination = destination,
-                    onStart = { startBoard(false) }, onSim = { startBoard(true) }, onStop = ::stopBoard,
-                    onReverse = { SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_REVERSE) },
-                )
-            }
-            item {
-                DestinationCard(
-                    repo = repo, destination = destination, query = query, onQuery = { query = it },
-                    favorites = favorites, recents = recents, plan = plan, origin = origin,
-                    hasLocation = perms.location,
-                    onChoose = ::chooseDestination,
-                    onToggleFav = { name ->
-                        val added = prefs.toggleFavorite(name)
-                        favorites = prefs.favorites
-                        toast(if (added) "★ 즐겨찾기에 추가했어요." else "즐겨찾기에서 뺐어요.")
-                    },
-                    onLocate = { fetchLocation(ctx) { lat, lng -> myPos = lat to lng } },
-                )
-            }
-            item { LineCard(repo, selectedLine, ::chooseLine) }
-            item {
-                SectionCard("🔔 알림 설정") {
-                    Text("목적지·환승역 몇 정거장 전에 알릴까요?", style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (n in 1..3) {
-                            ChoiceChip("${n}정거장 전", null, stopsBefore == n) {
-                                stopsBefore = n
-                                prefs.alertStopsBefore = n
-                                alertsChanged()
+                item {
+                    if (running) {
+                        LiveCard(
+                            repo = repo, live = live, simulating = simulating,
+                            onReverse = { SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_REVERSE) },
+                            onShowPopup = ::showPopup,
+                            onStop = ::stopBoard,
+                            onRealGps = { startBoard(false) },
+                        )
+                    } else {
+                        HeroCard(
+                            repo = repo, destination = destination, plan = plan, origin = origin,
+                            hasLocation = perms.location,
+                            onStart = { startBoard(false) }, onSim = { startBoard(true) },
+                        )
+                    }
+                }
+                destination?.let { dest ->
+                    item {
+                        RouteCard(
+                            repo = repo, destination = dest, plan = plan, origin = origin,
+                            routeOptions = routeOptions, routeMode = routeMode, onRouteMode = ::chooseRouteMode,
+                            isFavorite = dest in favorites,
+                            onToggleFav = {
+                                val added = prefs.toggleFavorite(dest)
+                                favorites = prefs.favorites
+                                toast(if (added) "★ 즐겨찾기에 추가했어요." else "즐겨찾기에서 뺐어요.")
+                            },
+                            onClear = { chooseDestination(null) },
+                            hasLocation = perms.location,
+                            onLocate = { fetchLocation(ctx) { lat, lng -> myPos = lat to lng } },
+                        )
+                    }
+                }
+                item {
+                    SearchCard(
+                        repo = repo, destination = destination, query = query, onQuery = { query = it },
+                        favorites = favorites, recents = recents, onChoose = ::chooseDestination,
+                    )
+                }
+                item { LineCard(repo, selectedLine, ::chooseLine) }
+                item {
+                    SectionCard("알림", accent = SubwayPalette.Amber) {
+                        Text("목적지·환승역 몇 정거장 전에 알릴까요?", style = MaterialTheme.typography.titleMedium)
+                        SegmentedControl(listOf("1정거장 전", "2정거장 전", "3정거장 전"), stopsBefore - 1) { i ->
+                            stopsBefore = i + 1
+                            prefs.alertStopsBefore = i + 1
+                            alertsChanged()
+                        }
+                        Column {
+                            SettingSwitch("잠금화면·상단 알림", "화면이 꺼져 있어도 알림으로 확실히 알려줘요", headsUp) {
+                                headsUp = it; prefs.alertHeadsUp = it
+                            }
+                            SettingSwitch("진동", null, vibrate) { vibrate = it; prefs.alertVibrate = it }
+                            SettingSwitch("음성 안내", "“다음 역은 목적지인 강남역입니다” (이어폰 추천)", tts) {
+                                tts = it; prefs.alertTts = it
+                            }
+                            SettingSwitch("매 역 음성 안내", "“이번 역은 ○○입니다”를 역마다 읽어줘요", eachStation) {
+                                eachStation = it; prefs.announceEachStation = it
+                            }
+                            SettingSwitch("강력 알람 (졸음 방지)", "확인을 누를 때까지 알람음이 반복돼요", strong) {
+                                strong = it; prefs.alertStrong = it
                             }
                         }
                     }
-                    SettingSwitch("잠금화면·상단 알림", "화면이 꺼져 있어도 알림으로 확실히 알려줘요", headsUp) {
-                        headsUp = it; prefs.alertHeadsUp = it
-                    }
-                    SettingSwitch("진동", null, vibrate) { vibrate = it; prefs.alertVibrate = it }
-                    SettingSwitch("음성 안내", "“다음 역은 목적지인 강남역입니다” (이어폰 추천)", tts) {
-                        tts = it; prefs.alertTts = it
-                    }
-                    SettingSwitch("매 역 음성 안내", "“이번 역은 ○○입니다”를 역마다 읽어줘요", eachStation) {
-                        eachStation = it; prefs.announceEachStation = it
-                    }
-                    SettingSwitch("강력 알람 (졸음 방지)", "확인을 누를 때까지 알람음이 반복돼요", strong) {
-                        strong = it; prefs.alertStrong = it
+                }
+                item {
+                    SectionCard("글자 크기 · 팝업", accent = SubwayPalette.Sky) {
+                        LabeledSlider(
+                            "앱 글자 크기", "${(fontScale * 100).roundToInt()}%", fontScale, 1.0f..1.6f, 5,
+                            onChange = onFontScaleChange,
+                            onFinished = { prefs.appFontScale = fontScale },
+                        )
+                        LabeledSlider(
+                            "팝업 글자 크기", "${(popupScale * 100).roundToInt()}%", popupScale,
+                            AppPrefs.MIN_POPUP_SCALE..AppPrefs.MAX_POPUP_SCALE, 11,
+                            onChange = { popupScale = it },
+                            onFinished = {
+                                prefs.popupScale = popupScale
+                                SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_STYLE)
+                            },
+                        )
+                        LabeledSlider(
+                            "팝업 진하기", "$popupAlpha%", popupAlpha.toFloat(), 50f..100f, 9,
+                            onChange = { popupAlpha = it.roundToInt() },
+                            onFinished = {
+                                prefs.popupAlpha = popupAlpha
+                                SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_STYLE)
+                            },
+                        )
+                        PopupPreview(popupScale, popupAlpha)
                     }
                 }
-            }
-            item {
-                SectionCard("🔠 글자 크기 · 팝업") {
-                    LabeledSlider(
-                        "앱 글자 크기", "${(fontScale * 100).roundToInt()}%", fontScale, 1.0f..1.6f, 5,
-                        onChange = onFontScaleChange,
-                        onFinished = { prefs.appFontScale = fontScale },
-                    )
-                    LabeledSlider(
-                        "팝업 글자 크기", "${(popupScale * 100).roundToInt()}%", popupScale,
-                        AppPrefs.MIN_POPUP_SCALE..AppPrefs.MAX_POPUP_SCALE, 11,
-                        onChange = { popupScale = it },
-                        onFinished = {
-                            prefs.popupScale = popupScale
-                            SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_STYLE)
-                        },
-                    )
-                    LabeledSlider(
-                        "팝업 진하기", "$popupAlpha%", popupAlpha.toFloat(), 50f..100f, 9,
-                        onChange = { popupAlpha = it.roundToInt() },
-                        onFinished = {
-                            prefs.popupAlpha = popupAlpha
-                            SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_STYLE)
-                        },
-                    )
-                    PopupPreview(popupScale, popupAlpha)
-                }
-            }
-            item {
-                SectionCard("🤖 탑승 자동 감지") {
-                    SettingSwitch(
-                        "지하철 탑승 감지 시 알려주기",
-                        "탑승이 감지되면 알림이 와요. 누르면 전광판이 켜집니다. (버스·차량에서도 감지될 수 있어요)",
-                        autoLaunch,
-                    ) { on ->
-                        autoLaunch = on
-                        prefs.autoLaunch = on
-                        if (on) {
-                            if (perms.activity) BoardingDetector.register(ctx)
-                            else permLauncher.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
-                        } else {
-                            BoardingDetector.unregister(ctx)
+                item {
+                    SectionCard("탑승 자동 감지", accent = SubwayPalette.Purple) {
+                        SettingSwitch(
+                            "지하철 탑승 감지 시 알려주기",
+                            "탑승이 감지되면 알림이 와요. 누르면 전광판이 켜집니다. (버스·차량에서도 감지될 수 있어요)",
+                            autoLaunch,
+                            divider = false,
+                        ) { on ->
+                            autoLaunch = on
+                            prefs.autoLaunch = on
+                            if (on) {
+                                if (perms.activity) BoardingDetector.register(ctx)
+                                else permLauncher.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
+                            } else {
+                                BoardingDetector.unregister(ctx)
+                            }
+                        }
+                        if (autoLaunch && !perms.activity) {
+                            AlertBanner("‘신체 활동’ 권한이 있어야 탑승을 감지할 수 있어요.", SubwayPalette.Amber)
                         }
                     }
-                    if (autoLaunch && !perms.activity) {
-                        Text("⚠️ ‘신체 활동’ 권한이 있어야 탑승을 감지할 수 있어요.", color = SubwayPalette.Amber)
-                    }
                 }
+                if (perms.coreReady) {
+                    item { PermissionsCard(perms, ::requestCore, ctx) }
+                }
+                item { TipsCard() }
             }
-            if (perms.coreReady) {
-                item { PermissionsCard(perms, ::requestCore, ctx) }
-            }
-            item { TipsCard() }
         }
     }
 }
@@ -392,163 +441,371 @@ private fun fetchLocation(ctx: Context, onResult: (Double, Double) -> Unit) {
 }
 
 private fun formatDist(m: Double): String =
-    if (m >= 1000) String.format(java.util.Locale.KOREA, "%.1fkm", m / 1000) else "${m.roundToInt()}m"
+    if (m >= 1000) String.format(Locale.KOREA, "%.1fkm", m / 1000) else "${m.roundToInt()}m"
+
+private fun etaText(seconds: Int): String =
+    SimpleDateFormat("HH:mm", Locale.KOREA).format(Date(System.currentTimeMillis() + seconds * 1000L))
 
 @Composable
 private fun Header(running: Boolean, simulating: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("🚇", fontSize = 34.sp)
-        Spacer(Modifier.width(10.dp))
+    Row(Modifier.padding(horizontal = 2.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        BrandMark(46.dp)
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text("지하철 미니 전광판", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
             Text(
-                "수도권 1~9호선 · 인천 1·2호선 · 하차/환승 알림",
-                style = MaterialTheme.typography.bodyMedium,
-                color = SubwayPalette.SubText,
+                "지하철 미니 전광판",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            Text("수도권 24개 노선 · 하차·환승 알림", style = MaterialTheme.typography.bodyMedium, color = SubwayPalette.SubText)
         }
+        Spacer(Modifier.width(8.dp))
         val (c, t) = when {
             simulating -> SubwayPalette.Blue to "모의 주행"
             running -> SubwayPalette.Green to "운행 중"
             else -> SubwayPalette.Muted to "꺼짐"
         }
-        Row(
+        StatusPill(c, t)
+    }
+}
+
+/** 꺼져 있을 때 맨 위 큰 카드: 목적지 요약 + 켜기 버튼 */
+@Composable
+private fun HeroCard(
+    repo: StationRepository,
+    destination: String?,
+    plan: RoutePlan?,
+    origin: Pair<Station, Double>?,
+    hasLocation: Boolean,
+    onStart: () -> Unit,
+    onSim: () -> Unit,
+) {
+    val soft = Color.White.copy(alpha = 0.78f)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(28.dp))
+            .background(SubwayPalette.Hero)
+            .padding(22.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (destination != null) {
+            Text("목적지", style = MaterialTheme.typography.titleSmall, color = soft)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FitText(
+                    destination,
+                    MaterialTheme.typography.headlineLarge,
+                    color = Color.White,
+                    modifier = Modifier.weight(1f, fill = false),
+                    minScale = 0.6f,
+                )
+                Spacer(Modifier.width(10.dp))
+                val group = remember(destination) { repo.group(destination) }
+                group?.stations?.distinctBy { it.shortLine }?.take(4)?.forEach {
+                    LineBadge(it.shortLine, it.colorHex, 26.dp)
+                    Spacer(Modifier.width(4.dp))
+                }
+            }
+            Text(
+                when {
+                    plan != null && plan.isArrived -> "지금 ${destination}역 근처에 있어요"
+                    plan != null && origin != null ->
+                        "${origin.first.cleanName}에서 약 ${plan.totalMinutes}분 · 환승 ${plan.transfers}회 · ${etaText(plan.totalSeconds)} 도착"
+                    hasLocation -> "현재 위치를 찾는 중이에요…"
+                    else -> "위치를 허용하면 걸리는 시간을 알려드려요"
+                },
+                style = MaterialTheme.typography.bodyLarge,
+                color = Color.White.copy(alpha = 0.9f),
+            )
+        } else {
+            Text("시작하기", style = MaterialTheme.typography.titleSmall, color = soft)
+            Text("어디로 가세요?", style = MaterialTheme.typography.headlineLarge, color = Color.White)
+            Text(
+                "목적지를 정하면 환승역과 내릴 역 전에 알려드려요.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = Color.White.copy(alpha = 0.9f),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(
             Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(c.copy(alpha = 0.15f))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxWidth()
+                .height(62.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.White)
+                .clickable(onClick = onStart),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(Modifier.size(9.dp).clip(CircleShape).background(c))
-            Spacer(Modifier.width(6.dp))
-            Text(t, color = c, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            Text("▶  전광판 켜기", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black), color = Color(0xFF2848C9))
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.White.copy(alpha = 0.16f))
+                .clickable(onClick = onSim),
+            contentAlignment = Alignment.Center,
+        ) {
+            FitText(
+                if (destination != null) "${destination}까지 모의 주행" else "모의 주행으로 미리 보기",
+                MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = Color.White,
+                minScale = 0.7f,
+            )
+        }
+        Text(
+            "모의 주행은 GPS 없이 1~2분 동안 실제 경로를 따라 달리며 알림을 미리 보여줘요.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = soft,
+        )
+    }
+}
+
+/** 켜져 있을 때 맨 위 카드: 노선 색 띠 + 실시간 전광판 + 조작 버튼 */
+@Composable
+private fun LiveCard(
+    repo: StationRepository,
+    live: SubwayRouteState?,
+    simulating: Boolean,
+    onReverse: () -> Unit,
+    onShowPopup: () -> Unit,
+    onStop: () -> Unit,
+    onRealGps: () -> Unit,
+) {
+    val lineColor = parseLineColor(live?.lineColorHex, SubwayPalette.Blue)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(26.dp),
+        colors = CardDefaults.cardColors(containerColor = SubwayPalette.Card),
+        border = BorderStroke(1.dp, SubwayPalette.Hairline),
+    ) {
+        Box(Modifier.fillMaxWidth().height(6.dp).background(lineColor))
+        Column(
+            Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (live != null && (live.currentStation != null || live.statusMessage.isNotEmpty())) {
+                LiveBoard(live, repo)
+            } else {
+                Text(
+                    "위치를 찾는 중이에요… 역 근처에서 자동으로 표시됩니다.",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SubwayPalette.SubText,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionTile("⇄ 방향", Modifier.weight(1f), onClick = onReverse)
+                ActionTile("📌 팝업", Modifier.weight(1f), onClick = onShowPopup)
+                ActionTile(
+                    "끄기", Modifier.weight(1f),
+                    color = Color(0xFFFCA5A5), background = SubwayPalette.Red.copy(alpha = 0.14f), onClick = onStop,
+                )
+            }
+            if (simulating) {
+                ActionTile(
+                    "실제 GPS로 바꾸기", Modifier.fillMaxWidth(),
+                    color = Color.White, background = SubwayPalette.Blue, onClick = onRealGps,
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun ControlCard(
-    running: Boolean,
-    simulating: Boolean,
-    live: SubwayRouteState?,
-    destination: String?,
-    onStart: () -> Unit,
-    onSim: () -> Unit,
-    onStop: () -> Unit,
-    onReverse: () -> Unit,
+private fun ActionTile(
+    label: String,
+    modifier: Modifier,
+    color: Color = SubwayPalette.Text,
+    background: Color = SubwayPalette.CardHigh,
+    onClick: () -> Unit,
 ) {
-    val title = when {
-        simulating -> "🧪 모의 주행 중"
-        running -> "🟢 실시간 전광판"
-        else -> "▶ 시작하기"
+    Box(
+        modifier
+            .height(54.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(background)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        FitText(label, MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = color, minScale = 0.7f)
     }
-    SectionCard(title) {
-        if (running) {
-            if (live != null && (live.currentStation != null || live.statusMessage.isNotEmpty())) {
-                LiveBoard(live)
-            } else {
-                Text("위치를 찾는 중이에요… 역 근처에서 자동으로 표시됩니다.", color = SubwayPalette.SubText)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onReverse, modifier = Modifier.weight(1f).height(52.dp)) { Text("⇄ 방향") }
-                if (simulating) {
-                    FilledTonalButton(onClick = onStart, modifier = Modifier.weight(1.2f).height(52.dp)) { Text("실제 GPS로") }
-                }
-                Button(
-                    onClick = onStop,
-                    modifier = Modifier.weight(1f).height(52.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7F1D1D), contentColor = Color.White),
-                ) { Text("끄기") }
-            }
-        } else {
-            Button(
-                onClick = onStart,
-                modifier = Modifier.fillMaxWidth().height(64.dp),
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                Text("전광판 켜기", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            }
-            FilledTonalButton(onClick = onSim, modifier = Modifier.fillMaxWidth().height(54.dp)) {
-                Text(
-                    if (destination != null) "🧪 ${destination}까지 모의 주행" else "🧪 모의 주행 (테스트)",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            }
+}
+
+/** 목적지까지 경로: 경로 후보 + 타임라인 */
+@Composable
+private fun RouteCard(
+    repo: StationRepository,
+    destination: String,
+    plan: RoutePlan?,
+    origin: Pair<Station, Double>?,
+    routeOptions: List<RouteOption>,
+    routeMode: RouteMode,
+    onRouteMode: (RouteMode) -> Unit,
+    isFavorite: Boolean,
+    onToggleFav: () -> Unit,
+    onClear: () -> Unit,
+    hasLocation: Boolean,
+    onLocate: () -> Unit,
+) {
+    SectionCard(
+        "${destination}까지 경로",
+        accent = SubwayPalette.Blue,
+        trailing = {
             Text(
-                "모의 주행은 GPS 없이 실제 경로를 따라 1~2분 동안 달리면서 환승·하차 알림을 미리 보여줘요.",
-                style = MaterialTheme.typography.bodyMedium,
+                if (isFavorite) "★" else "☆",
+                fontSize = 26.sp,
+                color = if (isFavorite) SubwayPalette.Amber else SubwayPalette.SubText,
+                modifier = Modifier.clip(CircleShape).clickable(onClick = onToggleFav).padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+            TextButton(onClick = onClear) {
+                Text("해제", style = MaterialTheme.typography.titleSmall, color = SubwayPalette.SubText)
+            }
+        },
+    ) {
+        when {
+            plan != null && plan.isArrived ->
+                Text("지금 ${destination}역 근처에 있어요.", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.Green)
+            plan != null && origin != null -> {
+                Text(
+                    "출발 · ${origin.first.name} (${formatDist(origin.second)})",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = SubwayPalette.SubText,
+                )
+                if (routeOptions.size > 1) {
+                    routeOptions.forEach { opt ->
+                        RouteOptionCard(opt, selected = routeMode in opt.modes) { onRouteMode(opt.mode) }
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                RouteTimeline(plan, repo)
+            }
+            hasLocation -> TextButton(onClick = onLocate) {
+                Text("📍 현재 위치로 경로 미리보기", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.Blue)
+            }
+            else -> Text(
+                "위치 권한을 허용하면 경로·도착 예정 시각을 미리 보여드려요.",
+                style = MaterialTheme.typography.bodyLarge,
                 color = SubwayPalette.SubText,
             )
         }
     }
 }
 
+private fun modeColor(m: RouteMode): Color = when (m) {
+    RouteMode.FAST -> SubwayPalette.Sky
+    RouteMode.FEW_TRANSFERS -> Color(0xFFC4B5FD)
+    RouteMode.FEW_STOPS -> SubwayPalette.Green
+}
+
+/** 경로 후보 카드: 방식 · 시간 · 타는 노선 · 환승역 */
 @Composable
-private fun DestinationCard(
+private fun RouteOptionCard(opt: RouteOption, selected: Boolean, onClick: () -> Unit) {
+    val p = opt.plan
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) SubwayPalette.Blue.copy(alpha = 0.12f) else SubwayPalette.CardHigh)
+            .border(1.5.dp, if (selected) SubwayPalette.Blue else Color.Transparent, RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(
+                Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                opt.modes.forEach { m ->
+                    val c = modeColor(m)
+                    Text(
+                        "${m.icon} ${m.label}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(c.copy(alpha = 0.12f))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text("${p.totalMinutes}", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Black))
+                Text(
+                    "분",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = SubwayPalette.SubText,
+                    modifier = Modifier.padding(start = 2.dp, bottom = 3.dp),
+                )
+            }
+            if (selected) {
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier.size(24.dp).clip(CircleShape).background(SubwayPalette.Blue),
+                    contentAlignment = Alignment.Center,
+                ) { Text("✓", color = Color.White, fontWeight = FontWeight.Black, fontSize = 14.sp) }
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            p.segments.forEachIndexed { i, seg ->
+                if (i > 0) Text("›", color = SubwayPalette.Muted, style = MaterialTheme.typography.titleMedium)
+                LineBadge(seg.shortLine, seg.colorHex, 24.dp)
+            }
+        }
+        val via = if (p.transfers > 0) {
+            p.segments.drop(if (p.startsWithTransfer) 0 else 1).joinToString(", ") { it.from.cleanName } + " 환승"
+        } else "환승 없음"
+        Text("$via · ${p.totalStops}역", style = MaterialTheme.typography.bodyMedium, color = SubwayPalette.SubText)
+    }
+}
+
+/** 목적지 고르기: 검색 + 즐겨찾기 + 최근 */
+@Composable
+private fun SearchCard(
     repo: StationRepository,
     destination: String?,
     query: String,
     onQuery: (String) -> Unit,
     favorites: List<String>,
     recents: List<String>,
-    plan: RoutePlan?,
-    origin: Pair<Station, Double>?,
-    hasLocation: Boolean,
     onChoose: (String?) -> Unit,
-    onToggleFav: (String) -> Unit,
-    onLocate: () -> Unit,
 ) {
-    SectionCard("🎯 목적지 · 하차 알림") {
-        if (destination != null) {
-            val group = remember(destination) { repo.group(destination) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(destination, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.ExtraBold)
-                Spacer(Modifier.width(8.dp))
-                group?.stations?.distinctBy { it.shortLine }?.forEach {
-                    LineBadge(it.shortLine, it.colorHex, 24.dp)
-                    Spacer(Modifier.width(4.dp))
-                }
-                Spacer(Modifier.weight(1f))
-                val fav = destination in favorites
-                TextButton(onClick = { onToggleFav(destination) }) {
-                    Text(if (fav) "★" else "☆", fontSize = 26.sp, color = if (fav) SubwayPalette.Amber else SubwayPalette.SubText)
-                }
-                TextButton(onClick = { onChoose(null) }) { Text("해제") }
-            }
-            when {
-                plan != null && plan.isArrived -> Text("지금 ${destination}역 근처에 있어요.", color = SubwayPalette.Green)
-                plan != null && origin != null -> {
-                    Text(
-                        "📍 가까운 역: ${origin.first.name} (${formatDist(origin.second)})",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = SubwayPalette.SubText,
-                    )
-                    RouteTimeline(plan, repo)
-                }
-                hasLocation -> TextButton(onClick = onLocate) { Text("📍 현재 위치로 경로 미리보기") }
-                else -> Text("위치 권한을 허용하면 경로·도착 예정 시각을 미리 보여드려요.", color = SubwayPalette.SubText)
-            }
-        } else {
-            Text("내릴 역을 정하면 환승역·도착 전에 알려드려요.", color = SubwayPalette.SubText)
+    SectionCard(if (destination == null) "목적지 정하기" else "목적지 바꾸기", accent = SubwayPalette.Green) {
+        if (destination == null) {
+            Text("내릴 역을 정하면 환승역·도착 전에 알려드려요.", style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText)
         }
-
         val results = remember(query) { if (query.isBlank()) emptyList() else repo.search(query, 12) }
         OutlinedTextField(
             value = query,
             onValueChange = onQuery,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            label = { Text("🔍 역 이름 또는 초성 (예: 강남, ㄱㄴ)") },
+            placeholder = { Text("역 이름 또는 초성 (예: 강남, ㄱㄴ)", color = SubwayPalette.Muted) },
+            leadingIcon = { Text("🔍", fontSize = 18.sp) },
             trailingIcon = {
-                if (query.isNotEmpty()) TextButton(onClick = { onQuery("") }) { Text("✕", fontSize = 18.sp) }
+                if (query.isNotEmpty()) TextButton(onClick = { onQuery("") }) { Text("✕", fontSize = 18.sp, color = SubwayPalette.SubText) }
             },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { results.firstOrNull()?.let { onChoose(it.name) } }),
             textStyle = MaterialTheme.typography.titleMedium,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = SubwayPalette.CardHigh,
+                unfocusedContainerColor = SubwayPalette.CardHigh,
+                focusedBorderColor = SubwayPalette.Blue,
+                unfocusedBorderColor = Color.Transparent,
+                cursorColor = SubwayPalette.Blue,
+            ),
         )
         if (query.isNotBlank()) {
-            if (results.isEmpty()) Text("검색 결과가 없어요.", color = SubwayPalette.SubText)
+            if (results.isEmpty()) Text("검색 결과가 없어요.", style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText)
             results.forEach { g -> SearchResultRow(g) { onChoose(g.name) } }
         } else {
             if (favorites.isNotEmpty()) {
@@ -559,7 +816,7 @@ private fun DestinationCard(
             }
             val recentOnly = recents.filter { it !in favorites }
             if (recentOnly.isNotEmpty()) {
-                Text("🕘 최근 목적지", style = MaterialTheme.typography.titleSmall, color = SubwayPalette.SubText)
+                Text("최근 목적지", style = MaterialTheme.typography.titleSmall, color = SubwayPalette.SubText)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     recentOnly.forEach { name -> StationChip(name, repo, name == destination) { onChoose(name) } }
                 }
@@ -573,20 +830,19 @@ private fun SearchResultRow(g: StationGroup, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(SubwayPalette.CardHigh)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(g.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(g.name, style = MaterialTheme.typography.titleLarge)
             val full = g.stations.first().name
             if (full != g.name) Text(full, style = MaterialTheme.typography.bodyMedium, color = SubwayPalette.SubText)
         }
-        g.stations.distinctBy { it.shortLine }.forEach {
-            LineBadge(it.shortLine, it.colorHex, 26.dp)
-            Spacer(Modifier.width(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            g.stations.distinctBy { it.shortLine }.forEach { LineBadge(it.shortLine, it.colorHex, 26.dp) }
         }
     }
 }
@@ -596,14 +852,15 @@ private fun StationChip(name: String, repo: StationRepository, selected: Boolean
     val g = remember(name) { repo.group(name) }
     Row(
         Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else SubwayPalette.CardHigh)
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) SubwayPalette.Blue.copy(alpha = 0.18f) else SubwayPalette.CardHigh)
+            .border(1.5.dp, if (selected) SubwayPalette.Blue else Color.Transparent, RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         g?.stations?.distinctBy { it.shortLine }?.take(3)?.forEach {
-            Box(Modifier.size(10.dp).clip(CircleShape).background(parseLineColor(it.colorHex)))
+            Box(Modifier.size(9.dp).clip(CircleShape).background(parseLineColor(it.colorHex)))
             Spacer(Modifier.width(3.dp))
         }
         Spacer(Modifier.width(4.dp))
@@ -616,28 +873,29 @@ private fun ChoiceChip(label: String, colorHex: String?, selected: Boolean, onCl
     val color = if (colorHex != null) parseLineColor(colorHex) else SubwayPalette.Blue
     Row(
         Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (selected) color.copy(alpha = 0.28f) else SubwayPalette.CardHigh)
-            .border(2.dp, if (selected) color else Color.Transparent, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) color.copy(alpha = 0.22f) else SubwayPalette.CardHigh)
+            .border(1.5.dp, if (selected) color else Color.Transparent, RoundedCornerShape(50))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (colorHex != null) {
-            Box(Modifier.size(12.dp).clip(CircleShape).background(color))
-            Spacer(Modifier.width(6.dp))
+            Box(Modifier.size(11.dp).clip(CircleShape).background(color))
+            Spacer(Modifier.width(7.dp))
         }
         Text(
             label,
             style = MaterialTheme.typography.titleMedium,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) Color.White else SubwayPalette.Text,
         )
     }
 }
 
 @Composable
 private fun LineCard(repo: StationRepository, selected: String, onChoose: (String) -> Unit) {
-    SectionCard("🚇 탑승 호선") {
+    SectionCard("탑승 호선", accent = SubwayPalette.Indigo) {
         Text(
             "보통은 ‘자동’이 편해요. 여러 노선이 겹치는 곳에서 엉뚱한 노선으로 잡히면 타는 호선을 고정하세요.",
             style = MaterialTheme.typography.bodyMedium,
@@ -663,15 +921,39 @@ private fun LabeledSlider(
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            Text(valueText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = SubwayPalette.Blue)
+            Text(
+                valueText,
+                style = MaterialTheme.typography.titleSmall,
+                color = SubwayPalette.Blue,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(SubwayPalette.Blue.copy(alpha = 0.14f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range, steps = steps, onValueChangeFinished = onFinished)
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            steps = steps,
+            onValueChangeFinished = onFinished,
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = SubwayPalette.Blue,
+                inactiveTrackColor = SubwayPalette.Line,
+                activeTickColor = Color.White.copy(alpha = 0.35f),
+                inactiveTickColor = SubwayPalette.Muted,
+            ),
+        )
     }
 }
 
 @Composable
 private fun PermissionsCard(perms: PermState, requestCore: () -> Unit, ctx: Context) {
-    SectionCard(if (perms.coreReady) "✅ 권한" else "⚠️ 먼저 권한을 허용해 주세요") {
+    SectionCard(
+        if (perms.coreReady) "권한" else "먼저 권한을 허용해 주세요",
+        accent = if (perms.coreReady) SubwayPalette.Green else SubwayPalette.Amber,
+    ) {
         PermissionRow(
             "정확한 위치",
             if (perms.location && !perms.fine) "‘정확한 위치’를 켜야 역을 구분할 수 있어요" else "현재역을 찾는 데 필요해요",
@@ -713,7 +995,7 @@ private fun PermissionsCard(perms: PermState, requestCore: () -> Unit, ctx: Cont
 
 @Composable
 private fun TipsCard() {
-    SectionCard("💡 사용 팁") {
+    SectionCard("사용 팁", accent = SubwayPalette.Muted) {
         val tips = listOf(
             "팝업의 역 이름 줄을 좌우로 밀면 앞/뒤 역을 미리 볼 수 있어요. (탭하거나 10초 지나면 복귀)",
             "방향이 반대로 잡혔다면 팝업이나 알림의 ⇄ 버튼을 누르세요.",
@@ -721,7 +1003,15 @@ private fun TipsCard() {
             "목적지를 지나치거나 반대 방향 열차를 타면 바로 알려드려요.",
             "앱 아이콘을 길게 누르면 ‘전광판 켜기/끄기’ 바로가기가 있어요.",
         )
-        tips.forEach { Text("• $it", style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText) }
-        Spacer(Modifier.height(2.dp))
+        tips.forEachIndexed { i, tip ->
+            Row(verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier.size(26.dp).clip(CircleShape).background(SubwayPalette.CardHigh),
+                    contentAlignment = Alignment.Center,
+                ) { Text("${i + 1}", style = MaterialTheme.typography.labelLarge, color = SubwayPalette.SkyText) }
+                Spacer(Modifier.width(12.dp))
+                Text(tip, style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText, modifier = Modifier.weight(1f))
+            }
+        }
     }
 }

@@ -53,6 +53,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         runQuickAction()
+        // 앱을 열면 숨어 있던 팝업도 다시 보이게
+        if (SubwayOverlayService.isRunning) SubwayOverlayService.send(this, SubwayOverlayService.ACTION_ENSURE_POPUP)
     }
 
     private fun runQuickAction() {
