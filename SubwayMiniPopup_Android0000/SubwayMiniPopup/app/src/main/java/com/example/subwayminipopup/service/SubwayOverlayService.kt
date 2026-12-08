@@ -4,7 +4,10 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.KeyguardManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -57,7 +60,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_STOP = "com.example.subwayminipopup.STOP"
         const val EXTRA_LINE = "extra_line"
         const val EXTRA_DESTINATION = "extra_destination"
-        private const val CHANNEL_ID = "subway_overlay_channel"
+        private const val CHANNEL_ID = "subway_live_lockscreen_v2"
         private const val NOTIFICATION_ID = 1001
 
         @Volatile
@@ -92,9 +95,36 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
     private var isCollapsed = false
     private var isLinePickerOpen = false
     private var isSimulating = false
+    private var isScreenLocked = false
+    private var isReceiverRegistered = false
     private var previewOffset = 0
     private var lastAlertKey: String = ""
     private var currentState = SubwayRouteState()
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenLocked = true
+                    overlayView?.visibility = View.GONE
+                    updateNotification(currentState)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    isScreenLocked = false
+                    overlayView?.visibility = View.VISIBLE
+                    updateNotification(currentState)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val km = getSystemService(KeyguardManager::class.java)
+                    if (km != null && !km.isKeyguardLocked) {
+                        isScreenLocked = false
+                        overlayView?.visibility = View.VISIBLE
+                        updateNotification(currentState)
+                    }
+                }
+            }
+        }
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val previewResetRunnable = Runnable {
@@ -153,6 +183,13 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
             startForeground(NOTIFICATION_ID, buildNotification("지하철 위치 추적 준비 중..."))
             showOverlayWindow()
             applyPopupStyle()
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            registerReceiver(screenStateReceiver, filter)
+            isReceiverRegistered = true
             handler.postDelayed(staleCheckRunnable, 10_000L)
         } catch (_: Exception) {
             isRunning = false
@@ -586,15 +623,25 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                getString(R.string.channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            )
+                "지하철 실시간 전광판 (잠금화면/AOD)",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(
+        title: String,
+        body: String = "",
+        progress: Int = 0,
+        showProgress: Boolean = false
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -608,30 +655,67 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_directions)
-            .setContentTitle("지하철 미니 전광판 실행 중")
-            .setContentText(text)
-            .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "팝업 끄기", stopIntent)
+            .setContentTitle(title)
+            .setContentText(body.ifEmpty { title })
+            .setSubText(if (isScreenLocked) "잠금화면·AOD 모드" else "미니 팝업 실행 중")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setOngoing(true)
-            .build()
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "종료", stopIntent)
+
+        if (body.isNotEmpty()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        }
+        if (showProgress && progress in 1..99) {
+            builder.setProgress(100, progress, false)
+        }
+        return builder.build()
     }
 
     private fun updateNotification(state: SubwayRouteState) {
         val nm = getSystemService(NotificationManager::class.java)
-        val titleText = if (state.currentStation != null && state.nextStation != null) {
-            "[${state.shortLine}] ${state.currentStation.name} → ${state.nextStation.name}"
-        } else {
-            state.statusMessage
+        val lineTag = if (state.shortLine.isNotEmpty()) "[${state.shortLine}] " else ""
+        val title = when {
+            state.currentStation != null && state.nextStation != null ->
+                "${lineTag}${state.currentStation.name} ▸ ${state.nextStation.name}"
+            state.currentStation != null ->
+                "${lineTag}${state.currentStation.name}역"
+            else -> "지하철 미니 전광판"
         }
-        nm.notify(NOTIFICATION_ID, buildNotification(titleText))
+        val body = buildString {
+            if (state.directionLabel.isNotEmpty()) append(state.directionLabel)
+            if (state.statusMessage.isNotEmpty()) {
+                if (isNotEmpty()) append(" · ")
+                append(state.statusMessage)
+            }
+        }
+        nm.notify(
+            NOTIFICATION_ID,
+            buildNotification(
+                title = title,
+                body = body,
+                progress = state.progressPercent,
+                showProgress = state.nextStation != null
+            )
+        )
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
         isSimulating = false
+        if (isReceiverRegistered) {
+            try {
+                unregisterReceiver(screenStateReceiver)
+            } catch (_: Exception) {}
+            isReceiverRegistered = false
+        }
         handler.removeCallbacksAndMessages(null)
         stopLocationUpdates()
         tts?.stop()
