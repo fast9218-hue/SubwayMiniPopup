@@ -47,7 +47,19 @@ class StationRepository(private val context: Context) {
             stations.filter { it.line == lineFilter || it.shortLine == lineFilter }
         }
         val trimmed = query.trim()
-        val filtered = if (trimmed.isEmpty()) pool else pool.filter { it.name.contains(trimmed, ignoreCase = true) }
+        val withoutSuffix = if (trimmed.length >= 2 && trimmed.endsWith("역") && trimmed != "서울역") {
+            trimmed.dropLast(1)
+        } else {
+            trimmed
+        }
+        val filtered = if (trimmed.isEmpty()) {
+            pool
+        } else {
+            pool.filter {
+                it.name.contains(trimmed, ignoreCase = true) ||
+                    it.name.contains(withoutSuffix, ignoreCase = true)
+            }
+        }
         return filtered.distinctBy { "${it.shortLine}_${cleanName(it.name)}" }.take(40)
     }
 

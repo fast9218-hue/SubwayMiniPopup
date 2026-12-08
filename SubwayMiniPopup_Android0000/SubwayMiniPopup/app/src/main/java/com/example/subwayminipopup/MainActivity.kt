@@ -115,7 +115,7 @@ fun SubwayHomeScreen() {
 
     val searchResults = remember(destQuery, selectedLine) {
         if (destQuery.isBlank()) emptyList()
-        else repository.searchStations(destQuery, selectedLine).take(6)
+        else repository.searchStations(destQuery, null).take(8)
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -143,10 +143,12 @@ fun SubwayHomeScreen() {
             favoriteStations = updatedFavs
             prefs.edit().putString("favorite_stations", updatedFavs.joinToString(",")).apply()
         }
-        context.startService(Intent(context, SubwayOverlayService::class.java).apply {
-            action = SubwayOverlayService.ACTION_SET_DESTINATION
-            putExtra(SubwayOverlayService.EXTRA_DESTINATION, name)
-        })
+        try {
+            context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                action = SubwayOverlayService.ACTION_SET_DESTINATION
+                putExtra(SubwayOverlayService.EXTRA_DESTINATION, name)
+            })
+        } catch (_: Exception) {}
         statusText = if (name.isBlank()) "하차역 알림을 해제했습니다." else "'${name}역' 하차 및 환승 알림이 설정되었습니다."
     }
 
@@ -399,10 +401,28 @@ fun SubwayHomeScreen() {
                     }
                 }
 
-                // 즐겨찾기 / 최근 역 원터치 칩
+                if (destinationName.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFEFF6FF))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = "🎯 현재 지정된 하차역: ${destinationName}역 (환승·도착 자동 알림)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1D4ED8)
+                        )
+                    }
+                }
+
+                // 즐겨찾기 / 최근 역 원터치 칩 (현재 지정된 역 강조)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(favoriteStations) { fav ->
-                        SuggestionChip(
+                        FilterChip(
+                            selected = fav == destinationName,
                             onClick = { selectDestination(fav) },
                             label = { Text("⭐ $fav", fontSize = 12.sp) }
                         )
