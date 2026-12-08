@@ -48,6 +48,8 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         return lastLocation?.let { onLocationUpdate(it) }
     }
 
+    fun recomputeLastState(): SubwayRouteState? = lastLocation?.let { onLocationUpdate(it) }
+
     fun reverseDirection(): SubwayRouteState? {
         travelDirectionSign = when (travelDirectionSign) {
             1 -> -1
@@ -182,7 +184,12 @@ class SubwayRouteEngine(private val repository: StationRepository) {
         }
 
         val inTransit = distanceM > ARRIVAL_RADIUS_M
-        val stopsLabel = guidance?.remainingStops?.let { "${it}역 남음" }
+        val stopsLabel = guidance?.let { g ->
+            val mins = g.estimatedMinutes
+            val etaCal = java.util.Calendar.getInstance().apply { add(java.util.Calendar.MINUTE, mins) }
+            val etaStr = String.format("%02d:%02d", etaCal.get(java.util.Calendar.HOUR_OF_DAY), etaCal.get(java.util.Calendar.MINUTE))
+            "${g.remainingStops}역(약${mins}분·${etaStr}도착)"
+        }
         val boundText = if (!transferBound.isNullOrBlank()) " $transferBound" else ""
         val doorText = if (!fastDoor.isNullOrBlank()) " · 🚪${fastDoor}칸" else ""
 

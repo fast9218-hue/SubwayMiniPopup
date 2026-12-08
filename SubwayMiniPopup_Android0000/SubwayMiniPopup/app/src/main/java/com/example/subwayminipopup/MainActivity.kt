@@ -30,6 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,6 +121,18 @@ fun SubwayHomeScreen() {
         else repository.searchStations(destQuery, null).take(8)
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasLocationPerm = checkLocationPermission(context)
+                hasOverlayPerm = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -143,12 +158,14 @@ fun SubwayHomeScreen() {
             favoriteStations = updatedFavs
             prefs.edit().putString("favorite_stations", updatedFavs.joinToString(",")).apply()
         }
-        try {
-            context.startService(Intent(context, SubwayOverlayService::class.java).apply {
-                action = SubwayOverlayService.ACTION_SET_DESTINATION
-                putExtra(SubwayOverlayService.EXTRA_DESTINATION, name)
-            })
-        } catch (_: Exception) {}
+        if (SubwayOverlayService.isRunning) {
+            try {
+                context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                    action = SubwayOverlayService.ACTION_SET_DESTINATION
+                    putExtra(SubwayOverlayService.EXTRA_DESTINATION, name)
+                })
+            } catch (_: Exception) {}
+        }
         statusText = if (name.isBlank()) "하차역 알림을 해제했습니다." else "'${name}역' 하차 및 환승 알림이 설정되었습니다."
     }
 
@@ -284,11 +301,13 @@ fun SubwayHomeScreen() {
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFCBD5E1)),
                         onClick = {
-                            context.startService(
-                                Intent(context, SubwayOverlayService::class.java).apply {
-                                    action = SubwayOverlayService.ACTION_STOP
-                                }
-                            )
+                            if (SubwayOverlayService.isRunning) {
+                                context.startService(
+                                    Intent(context, SubwayOverlayService::class.java).apply {
+                                        action = SubwayOverlayService.ACTION_STOP
+                                    }
+                                )
+                            }
                             statusText = "미니 전광판을 종료했습니다."
                         }
                     ) {
@@ -357,12 +376,14 @@ fun SubwayHomeScreen() {
                             onClick = {
                                 selectedLine = item.key
                                 prefs.edit().putString("selected_line", item.key).apply()
-                                context.startService(
-                                    Intent(context, SubwayOverlayService::class.java).apply {
-                                        action = SubwayOverlayService.ACTION_SET_LINE
-                                        putExtra(SubwayOverlayService.EXTRA_LINE, item.key)
-                                    }
-                                )
+                                if (SubwayOverlayService.isRunning) {
+                                    context.startService(
+                                        Intent(context, SubwayOverlayService::class.java).apply {
+                                            action = SubwayOverlayService.ACTION_SET_LINE
+                                            putExtra(SubwayOverlayService.EXTRA_LINE, item.key)
+                                        }
+                                    )
+                                }
                                 statusText = if (item.key == "AUTO") "자동 호선 감지 모드입니다." else "${item.label}으로 설정했습니다."
                             },
                             leadingIcon = {
@@ -498,9 +519,11 @@ fun SubwayHomeScreen() {
                     onValueChange = {
                         popupAlpha = it
                         prefs.edit().putInt("popup_alpha", it.roundToInt()).apply()
-                        context.startService(Intent(context, SubwayOverlayService::class.java).apply {
-                            action = SubwayOverlayService.ACTION_SET_STYLE
-                        })
+                        if (SubwayOverlayService.isRunning) {
+                            context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                                action = SubwayOverlayService.ACTION_SET_STYLE
+                            })
+                        }
                     },
                     valueRange = 55f..100f
                 )
@@ -511,9 +534,11 @@ fun SubwayHomeScreen() {
                     onValueChange = {
                         popupScale = it
                         prefs.edit().putFloat("popup_scale", it).apply()
-                        context.startService(Intent(context, SubwayOverlayService::class.java).apply {
-                            action = SubwayOverlayService.ACTION_SET_STYLE
-                        })
+                        if (SubwayOverlayService.isRunning) {
+                            context.startService(Intent(context, SubwayOverlayService::class.java).apply {
+                                action = SubwayOverlayService.ACTION_SET_STYLE
+                            })
+                        }
                     },
                     valueRange = 0.85f..1.25f
                 )

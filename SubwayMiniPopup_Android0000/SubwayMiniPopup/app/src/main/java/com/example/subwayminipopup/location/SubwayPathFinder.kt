@@ -2,18 +2,28 @@ package com.example.subwayminipopup.location
 
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationRepository
-import java.util.ArrayDeque
+import java.util.PriorityQueue
 
 data class RouteGuidance(
     val remainingStops: Int,
+    val transferCount: Int,
+    val estimatedMinutes: Int,
     val nextTransferStation: String?,
     val nextTransferToLine: String?,
     val nextTransferBound: String?
 )
 
+/**
+ * 다익스트라(Dijkstra) 최단 시간 경로 탐색기
+ * - 일반 역간 이동: 2분
+ * - 타 노선 환승(이동+대기): 7분 가중치 (실제 체감 환승 시간 반영)
+ */
 class SubwayPathFinder(private val repository: StationRepository) {
 
     private data class Edge(val toId: String, val isTransfer: Boolean)
+    private data class NodeCost(val id: String, val cost: Int) : Comparable<NodeCost> {
+        override fun compareTo(other: NodeCost): Int = this.cost.compareTo(other.cost)
+    }
 
     private val stationById: Map<String, Station> by lazy {
         repository.getAllStations().associateBy { it.id }
@@ -63,35 +73,38 @@ class SubwayPathFinder(private val repository: StationRepository) {
         val destClean = StationRepository.cleanName(destinationName)
         if (destClean.isBlank()) return null
         if (StationRepository.cleanName(currentStation.name) == destClean) {
-            return RouteGuidance(0, null, null, null)
+            return RouteGuidance(0, 0, 0, null, null, null)
         }
 
         val dist = HashMap<String, Int>()
         val parent = HashMap<String, String?>()
-        val deque = ArrayDeque<String>()
+        val pq = PriorityQueue<NodeCost>()
 
         dist[currentStation.id] = 0
         parent[currentStation.id] = null
-        deque.addFirst(currentStation.id)
+        pq.add(NodeCost(currentStation.id, 0))
 
         var goalId: String? = null
 
-        while (deque.isNotEmpty()) {
-            val u = deque.removeFirst()
+        while (pq.isNotEmpty()) {
+            val (u, uCost) = pq.poll() ?: break
+            val bestRecorded = dist[u] ?: Int.MAX_VALUE
+            if (uCost > bestRecorded) continue
+
             val uStation = stationById[u] ?: continue
             if (StationRepository.cleanName(uStation.name) == destClean) {
                 goalId = u
                 break
             }
-            val uCost = dist[u] ?: continue
+
             for (edge in adjacency[u].orEmpty()) {
-                val w = if (edge.isTransfer) 10 else 1
-                val newCost = uCost + w
+                val weight = if (edge.isTransfer) 7 else 2
+                val newCost = uCost + weight
                 val oldCost = dist[edge.toId]
                 if (oldCost == null || newCost < oldCost) {
                     dist[edge.toId] = newCost
                     parent[edge.toId] = u
-                    if (w == 1) deque.addFirst(edge.toId) else deque.addLast(edge.toId)
+                    pq.add(NodeCost(edge.toId, newCost))
                 }
             }
         }
@@ -104,9 +117,10 @@ class SubwayPathFinder(private val repository: StationRepository) {
             cur = parent[cur]
         }
         path.reverse()
-        if (path.size < 2) return RouteGuidance(0, null, null, null)
+        if (path.size < 2) return RouteGuidance(0, 0, 0, null, null, null)
 
         var stops = 0
+        var transfers = 0
         var firstTransferStation: String? = null
         var firstTransferLine: String? = null
         var firstTransferBound: String? = null
@@ -115,10 +129,10 @@ class SubwayPathFinder(private val repository: StationRepository) {
             val a = path[i]
             val b = path[i + 1]
             if (a.line != b.line) {
+                transfers += 1
                 if (firstTransferStation == null) {
                     firstTransferStation = StationRepository.cleanName(a.name)
                     firstTransferLine = b.shortLine
-                    // 환승 후 다음 역(path[i + 2])을 이용해 갈아탈 방면(종점) 계산
                     val nextOnNewLine = path.getOrNull(i + 2)
                     if (nextOnNewLine != null && nextOnNewLine.line == b.line) {
                         firstTransferBound = computeBoundLabel(b, nextOnNewLine)
@@ -129,8 +143,12 @@ class SubwayPathFinder(private val repository: StationRepository) {
             }
         }
 
+        val etaMinutes = (stops * 2 + transfers * 5).coerceAtLeast(1)
+
         return RouteGuidance(
             remainingStops = stops,
+            transferCount = transfers,
+            estimatedMinutes = etaMinutes,
             nextTransferStation = firstTransferStation,
             nextTransferToLine = firstTransferLine,
             nextTransferBound = firstTransferBound

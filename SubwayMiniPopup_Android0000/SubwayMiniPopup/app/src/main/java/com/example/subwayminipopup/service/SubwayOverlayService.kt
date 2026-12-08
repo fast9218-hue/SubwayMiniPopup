@@ -60,6 +60,9 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         private const val CHANNEL_ID = "subway_overlay_channel"
         private const val NOTIFICATION_ID = 1001
 
+        @Volatile
+        var isRunning: Boolean = false
+
         val SUPPORTED_LINES = listOf(
             "AUTO" to "자동",
             "1호선" to "1",
@@ -126,6 +129,15 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
 
     override fun onCreate() {
         super.onCreate()
+        val hasFine = androidx.core.content.ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasFine || !android.provider.Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return
+        }
+
+        isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         repository = StationRepository(this)
@@ -136,11 +148,16 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         routeEngine.setLockedLine(prefs.getString("selected_line", "AUTO"))
         routeEngine.destinationStationName = prefs.getString("destination_station", null)
 
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("지하철 위치 추적 준비 중..."))
-        showOverlayWindow()
-        applyPopupStyle()
-        handler.postDelayed(staleCheckRunnable, 10_000L)
+        try {
+            createNotificationChannel()
+            startForeground(NOTIFICATION_ID, buildNotification("지하철 위치 추적 준비 중..."))
+            showOverlayWindow()
+            applyPopupStyle()
+            handler.postDelayed(staleCheckRunnable, 10_000L)
+        } catch (_: Exception) {
+            isRunning = false
+            stopSelf()
+        }
     }
 
     override fun onInit(status: Int) {
@@ -151,6 +168,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!isRunning) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopSelf()
@@ -164,6 +185,11 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
                 val dest = intent.getStringExtra(EXTRA_DESTINATION)
                 routeEngine.destinationStationName = dest?.takeIf { it.isNotBlank() }
                 lastAlertKey = ""
+                routeEngine.recomputeLastState()?.let {
+                    currentState = it
+                    updateOverlayUi(routeEngine.getPreviewState(currentState, previewOffset))
+                    updateNotification(currentState)
+                }
             }
             ACTION_SET_STYLE -> {
                 applyPopupStyle()
@@ -235,7 +261,9 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun stopLocationUpdates() {
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        if (::fusedLocationClient.isInitialized) {
+            fusedLocationClient.removeLocationUpdates(locationCallback)
+        }
     }
 
     private fun startSimulation(targetLine: String) {
@@ -327,9 +355,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
+            val prefs = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
             gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 180
+            x = prefs.getInt("popup_x", 40)
+            y = prefs.getInt("popup_y", 180)
         }
 
         var initialX = 0
@@ -352,6 +381,14 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
                     windowManager.updateViewLayout(view, params)
                     true
                 }
+                MotionEvent.ACTION_UP -> {
+                    getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt("popup_x", params.x)
+                        .putInt("popup_y", params.y)
+                        .apply()
+                    true
+                }
                 else -> false
             }
         }
@@ -361,10 +398,25 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
         val linePickerContainer = view.findViewById<LinearLayout>(R.id.linePickerContainer)
         val routeContainer = view.findViewById<LinearLayout>(R.id.routeContainer)
         val progressTransit = view.findViewById<ProgressBar>(R.id.progressTransit)
+        val tvPrev = view.findViewById<TextView>(R.id.tvPrevStation)
+        val tvArrowPrev = view.findViewById<TextView>(R.id.tvArrowPrev)
         val tvStatusDetail = view.findViewById<TextView>(R.id.tvStatusDetail)
+        val btnTtsToggle = view.findViewById<TextView>(R.id.btnTtsToggle)
         val btnReverse = view.findViewById<TextView>(R.id.btnReverse)
         val btnCollapse = view.findViewById<TextView>(R.id.btnCollapse)
         val btnClose = view.findViewById<TextView>(R.id.btnClose)
+
+        fun refreshTtsIcon() {
+            val on = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE).getBoolean("alert_tts", false)
+            btnTtsToggle.text = if (on) "🔊" else "🔇"
+        }
+        refreshTtsIcon()
+        btnTtsToggle.setOnClickListener {
+            val prefs = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE)
+            val next = !prefs.getBoolean("alert_tts", false)
+            prefs.edit().putBoolean("alert_tts", next).apply()
+            refreshTtsIcon()
+        }
 
         SUPPORTED_LINES.forEach { (lineKey, label) ->
             val chip = TextView(this).apply {
@@ -461,6 +513,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
             val vis = if (isCollapsed) View.GONE else View.VISIBLE
             tvStatusDetail.visibility = vis
             progressTransit.visibility = vis
+            tvPrev.visibility = vis
+            tvArrowPrev.visibility = vis
             btnCollapse.text = if (isCollapsed) "+" else "—"
             routeContainer.visibility = View.VISIBLE
         }
@@ -477,7 +531,18 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
     private fun updateOverlayUi(state: SubwayRouteState) {
         val view = overlayView ?: return
         val tvLineBadge = view.findViewById<TextView>(R.id.tvLineBadge)
+        val tvLiveDot = view.findViewById<TextView>(R.id.tvLiveDot)
         val tvDirection = view.findViewById<TextView>(R.id.tvDirection)
+        val btnTtsToggle = view.findViewById<TextView>(R.id.btnTtsToggle)
+        val ttsOn = getSharedPreferences("subway_prefs", Context.MODE_PRIVATE).getBoolean("alert_tts", false)
+        btnTtsToggle.text = if (ttsOn) "🔊" else "🔇"
+        tvLiveDot.setTextColor(
+            when {
+                state.isPreviewMode -> Color.parseColor("#60A5FA")
+                state.isSignalWeak -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#4ADE80")
+            }
+        )
         val tvPrev = view.findViewById<TextView>(R.id.tvPrevStation)
         val tvCur = view.findViewById<TextView>(R.id.tvCurrentStation)
         val tvNext = view.findViewById<TextView>(R.id.tvNextStation)
@@ -565,6 +630,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         isSimulating = false
         handler.removeCallbacksAndMessages(null)
         stopLocationUpdates()
