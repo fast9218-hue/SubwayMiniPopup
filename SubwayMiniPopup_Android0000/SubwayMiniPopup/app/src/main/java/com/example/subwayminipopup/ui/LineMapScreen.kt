@@ -56,6 +56,9 @@ import com.example.subwayminipopup.data.AppPrefs
 import com.example.subwayminipopup.data.ArrivalApi
 import com.example.subwayminipopup.data.Station
 import com.example.subwayminipopup.data.StationLoader
+import com.example.subwayminipopup.data.RoutePlan
+import com.example.subwayminipopup.location.SubwayPathFinder
+import com.example.subwayminipopup.service.SubwayOverlayService
 import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.service.LiveStore
 
@@ -110,6 +113,31 @@ fun LineMapScreen(
     val color = parseLineColor(stations.firstOrNull()?.colorHex)
     var picked by remember { mutableStateOf<Station?>(null) }
 
+    // 전체 지도에 그릴 경로: 운행 중이면 그 경로, 아니면 지금 위치 근처 역 → 목적지
+    val dest = live?.destinationName ?: destination
+    var myPos by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    LaunchedEffect(dest) {
+        if (liveStation == null && dest != null && SubwayOverlayService.hasLocationPermission(ctx)) {
+            fetchLocation(ctx) { lat, lng -> myPos = lat to lng }
+        }
+    }
+    val fallbackPlan: RoutePlan? = remember(myPos, dest) {
+        val o = myPos?.let { (lat, lng) -> repo.nearest(lat, lng, null, 1).firstOrNull()?.first }
+        if (o != null && dest != null) SubwayPathFinder(repo).plan(o, dest, prefs.routeMode) else null
+    }
+    val plan: RoutePlan? = live?.route ?: fallbackPlan
+
+    // 보기: 0 전체 지도, 1 호선별 목록
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    val header: @Composable () -> Unit = {
+        ScreenTitle(
+            "노선도",
+            if (mode == 0) "전체 노선을 한눈에 · 흰 동그라미에서 갈아타요" else "호선을 고르고, 역을 누르면 목적지·실시간 도착을 볼 수 있어요",
+        )
+        Spacer(Modifier.height(10.dp))
+        SegmentedControl(listOf("🗺️ 전체 지도", "📋 호선별 목록"), mode) { mode = it }
+    }
+
     val listState = rememberLazyListState()
     val headerCount = 3
     val focusIndex = stations.indexOfFirst { s ->
@@ -120,7 +148,9 @@ fun LineMapScreen(
         else listState.scrollToItem(0)
     }
 
-    LazyColumn(
+    if (mode == 0) {
+        NetworkMapView(repo, pad, liveStation, dest, plan, header) { picked = it }
+    } else LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -129,7 +159,7 @@ fun LineMapScreen(
             bottom = pad.calculateBottomPadding() + 24.dp,
         ),
     ) {
-        item { ScreenTitle("노선도", "호선을 고르고, 역을 누르면 목적지·실시간 도착을 볼 수 있어요") }
+        item { Column { header() } }
 
         // ── 호선 고르기
         item {
@@ -348,8 +378,18 @@ private fun StationActionDialog(
         title = { Text(station.name, style = MaterialTheme.typography.headlineSmall) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (families.size > 1) {
+                    Text("🔁 여기서 갈아탈 수 있는 노선 ${families.size}개", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText)
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    families.forEach { f -> LineBadge(f, repo.familyColor(f), 26.dp) }
+                    families.forEach { f ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LineBadge(f, repo.familyColor(f), 26.dp)
+                            Spacer(Modifier.width(4.dp))
+                            Text(StationRepository.familyLabel(f), style = MaterialTheme.typography.titleSmall)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                    }
                 }
                 DialogButton("🎯  목적지로 정하기", SubwayPalette.Blue, Color.White, onDestination)
                 if (families.any { ArrivalApi.isCovered(it) }) {

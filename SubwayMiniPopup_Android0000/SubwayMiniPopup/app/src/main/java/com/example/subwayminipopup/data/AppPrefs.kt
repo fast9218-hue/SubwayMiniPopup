@@ -45,8 +45,8 @@ class AppPrefs(context: Context) {
 
     /** 서울 열린데이터광장 '실시간 지하철' 인증키 (실시간 도착 정보용) */
     var arrivalApiKey: String
-        get() = sp.getString("arrival_api_key", "")?.trim().orEmpty()
-        set(v) = sp.edit().putString("arrival_api_key", v.trim()).apply()
+        get() = cleanApiKey(sp.getString("arrival_api_key", "").orEmpty())
+        set(v) = sp.edit().putString("arrival_api_key", cleanApiKey(v)).apply()
 
     var alertVibrate: Boolean
         get() = sp.getBoolean("alert_vibrate", true)
@@ -145,6 +145,17 @@ class AppPrefs(context: Context) {
     }
 
     companion object {
+        /**
+         * 인증키 칸에 주소 전체를 붙여 넣어도 인증키만 골라냄.
+         * 예: "http://swopenapi.seoul.go.kr/api/subway/abc123/json/..." → "abc123"
+         */
+        fun cleanApiKey(raw: String): String {
+            val t = raw.trim()
+            Regex("/subway/([A-Za-z0-9]+)").find(t)?.let { return it.groupValues[1] }
+            Regex("seoul\\.go\\.kr(?::\\d+)?/([A-Za-z0-9]{16,})").find(t)?.let { return it.groupValues[1] }
+            return t.filter { it.isLetterOrDigit() && it.code < 128 }
+        }
+
         const val FILE = "subway_prefs"
         const val AUTO = "AUTO"
         const val MAX_RECENTS = 6

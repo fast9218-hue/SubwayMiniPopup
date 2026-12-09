@@ -442,8 +442,8 @@ fun KeySetupCard(initialKey: String, onSave: (String) -> Unit) {
         )
         val steps = listOf(
             "아래 ‘인증키 받으러 가기’를 눌러 서울 열린데이터광장에 로그인해요.",
-            "화면의 ‘인증키 신청’에서 실시간 지하철 인증키를 신청해요. (바로 나와요)",
-            "받은 인증키를 길게 눌러 복사한 뒤, 아래 칸에 붙여넣고 ‘저장’을 눌러요.",
+            "화면의 ‘인증키 신청’에서 실시간 지하철 인증키를 신청해요. (승인까지 기다려야 할 수 있어요)",
+            "받은 인증키를 길게 눌러 복사한 뒤, 아래 칸에 붙여넣고 ‘저장’을 눌러요. (인증키 글자만 넣어요)",
         )
         steps.forEachIndexed { i, s ->
             Row(verticalAlignment = Alignment.Top) {
