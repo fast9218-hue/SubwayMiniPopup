@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">지하철 미니 전광판</string>
-    <string name="channel_name">지하철 위치 추적</string>
+    <string name="app_name">지하철 다음역</string>
+    <string name="shortcut_start_short">전광판 켜기</string>
+    <string name="shortcut_start_long">지하철 다음역 전광판 켜기</string>
+    <string name="shortcut_stop_short">전광판 끄기</string>
+    <string name="shortcut_stop_long">지하철 다음역 전광판 끄기</string>
+    <string name="shortcut_work_short">출근</string>
+    <string name="shortcut_work_long">회사역으로 안내 시작</string>
+    <string name="shortcut_home_short">퇴근</string>
+    <string name="shortcut_home_long">집역으로 안내 시작</string>
+    <string name="widget_description">출근·퇴근 한 번에 켜기</string>
 </resources>
