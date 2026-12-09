@@ -127,35 +127,18 @@ fun LineMapScreen(
     }
     val plan: RoutePlan? = live?.route ?: fallbackPlan
 
-    // 보기: 0 전체 지도, 1 호선별 목록
+    // 보기: 0 노선도(반듯하게 다시 그린 것), 1 실제 위치 지도, 2 호선별 목록
     var mode by rememberSaveable { mutableIntStateOf(0) }
     val header: @Composable () -> Unit = {
-        // 제목 옆에 보기 바꾸기 단추 하나 (지도 칸을 넓게)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "노선도",
-                style = MaterialTheme.typography.headlineSmall,
-                color = SubwayPalette.Text,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                if (mode == 0) "📋 호선별 목록" else "🗺️ 전체 지도",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = SubwayPalette.SkyText,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(SubwayPalette.CardHigh)
-                    .clickable { mode = if (mode == 0) 1 else 0 }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            )
-        }
-        if (mode == 1) {
+        Text("노선도", style = MaterialTheme.typography.headlineSmall, color = SubwayPalette.Text)
+        Spacer(Modifier.height(8.dp))
+        SegmentedControl(listOf("노선도", "실제 위치", "호선별 목록"), mode) { mode = it }
+        if (mode == 2) {
             Text(
                 "호선을 고르고, 역을 누르면 목적지·실시간 도착을 볼 수 있어요",
                 style = MaterialTheme.typography.bodyMedium,
                 color = SubwayPalette.SubText,
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier.padding(top = 6.dp),
             )
         }
     }
@@ -171,7 +154,9 @@ fun LineMapScreen(
     }
 
     if (mode == 0) {
-        NetworkMapView(repo, pad, liveStation, dest, plan, header) { picked = it }
+        NetworkMapView(repo, true, pad, liveStation, dest, plan, header) { picked = it }
+    } else if (mode == 1) {
+        NetworkMapView(repo, false, pad, liveStation, dest, plan, header) { picked = it }
     } else LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),

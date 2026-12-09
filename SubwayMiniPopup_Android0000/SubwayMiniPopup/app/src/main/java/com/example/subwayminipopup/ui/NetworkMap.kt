@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -73,38 +74,134 @@ import kotlin.math.min
 /** 지도 위 역 하나. 이름이 같고 1km 안에 있는 역들은 하나로 묶음 (= 환승역) */
 internal class MapStop(
     val name: String,
-    val x: Float,
-    val y: Float,
     val families: List<String>,
     val stations: List<Station>,
+    raw: List<Pair<Float, Float>>,
 ) {
     val isTransfer: Boolean get() = families.size > 1
+    val x: Float = raw.map { it.first }.average().toFloat()
+    val y: Float = raw.map { it.second }.average().toFloat()
+
+    /** 노선별 역 자리 (겹치는 점은 하나로, 가까운 순으로 이어짐) — 선 위에 정확히 그리기용 */
+    val pxs: FloatArray
+    val pys: FloatArray
+
+    init {
+        val pts = ArrayList<Pair<Float, Float>>()
+        for (p in raw) {
+            if (pts.none { hypot(it.first - p.first, it.second - p.second) < 15f }) pts += p
+        }
+        // 가까운 점끼리 차례로 (알약이 꼬이지 않게)
+        val ordered = ArrayList<Pair<Float, Float>>()
+        if (pts.isNotEmpty()) {
+            val rest = pts.toMutableList()
+            var cur = rest.minByOrNull { it.first }!!
+            rest.remove(cur)
+            ordered += cur
+            while (rest.isNotEmpty()) {
+                val c = cur
+                cur = rest.minByOrNull { hypot(it.first - c.first, it.second - c.second) }!!
+                rest.remove(cur)
+                ordered += cur
+            }
+        }
+        pxs = FloatArray(ordered.size) { ordered[it].first }
+        pys = FloatArray(ordered.size) { ordered[it].second }
+    }
 }
 
-/** 노선 항목 하나의 선 (좌표는 미터 단위, 서울시청 근처가 0,0) */
-internal class MapLine(val family: String, val color: Color, val xs: FloatArray, val ys: FloatArray, val closed: Boolean)
+/**
+ * 반듯한 노선도 자리 (assets/schematic.json).
+ * 실제 역 위치를 바탕으로 선이 가로·세로·45도로만 가도록 새로 배치한 것. 1000 = 한 칸.
+ */
+internal class SchematicLayout(
+    private val pos: Map<String, Pair<Float, Float>>,
+    val riverXs: FloatArray,
+    val riverYs: FloatArray,
+) {
+    fun of(s: Station): Pair<Float, Float>? = pos[s.id]
 
-internal class NetworkModel(repo: StationRepository) {
+    companion object {
+        @Volatile private var cached: SchematicLayout? = null
+
+        fun get(ctx: android.content.Context): SchematicLayout? {
+            cached?.let { return it }
+            return try {
+                val text = ctx.assets.open("schematic.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parse(text).also { cached = it }
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        fun parse(text: String): SchematicLayout {
+            val o = org.json.JSONObject(text)
+            val p = o.getJSONObject("pos")
+            val map = HashMap<String, Pair<Float, Float>>()
+            for (k in p.keys()) {
+                val a = p.getJSONArray(k)
+                map[k] = a.getDouble(0).toFloat() to a.getDouble(1).toFloat()
+            }
+            val r = o.getJSONArray("river")
+            return SchematicLayout(
+                map,
+                FloatArray(r.length()) { r.getJSONArray(it).getDouble(0).toFloat() },
+                FloatArray(r.length()) { r.getJSONArray(it).getDouble(1).toFloat() },
+            )
+        }
+    }
+}
+
+/**
+ * 노선 항목 하나의 선. [slots]는 구간마다 옆으로 비켜 그릴 칸 수
+ * (두 노선이 같은 구간을 같이 달리면 -0.5 / +0.5 처럼 나란히). 실제 위치 지도에서는 없음.
+ */
+internal class MapLine(
+    val family: String, val color: Color, val xs: FloatArray, val ys: FloatArray, val closed: Boolean,
+    var slots: FloatArray? = null,
+)
+
+internal class NetworkModel(repo: StationRepository, private val schem: SchematicLayout? = null) {
+    /** 반듯한 노선도인지 (아니면 실제 위치 지도) */
+    val schematic: Boolean = schem != null
     val lines: List<MapLine>
     val stops: List<MapStop>
     private val stopById = HashMap<String, MapStop>()
+
+    private fun px(s: Station): Float = schem?.of(s)?.first ?: wx(s.lng)
+    private fun py(s: Station): Float = schem?.of(s)?.second ?: wy(s.lat)
+
+    private fun makeLine(family: String, color: Color, list: List<Station>, closed: Boolean): MapLine? {
+        val xs = ArrayList<Float>()
+        val ys = ArrayList<Float>()
+        for (st in list) {
+            val x = px(st)
+            val y = py(st)
+            // 같은 자리가 이어지면 하나로 (반듯한 노선도에서 한 역에 묶인 경우)
+            if (xs.isNotEmpty() && hypot(xs.last() - x, ys.last() - y) < 1f) continue
+            xs += x
+            ys += y
+        }
+        if (closed && xs.size > 2 && hypot(xs.first() - xs.last(), ys.first() - ys.last()) < 1f) {
+            xs.removeAt(xs.size - 1); ys.removeAt(ys.size - 1)
+        }
+        if (xs.size < 2) return null
+        return MapLine(family, color, xs.toFloatArray(), ys.toFloatArray(), closed && xs.size > 2)
+    }
 
     init {
         val ls = ArrayList<MapLine>()
         for (line in repo.stations.map { it.line }.distinct()) {
             val list = repo.lineStations(line)
             if (list.size < 2) continue
-            ls += MapLine(
-                list.first().shortLine, parseLineColor(list.first().colorHex),
-                FloatArray(list.size) { wx(list[it].lng) }, FloatArray(list.size) { wy(list[it].lat) },
-                repo.isCircular(line),
-            )
+            makeLine(list.first().shortLine, parseLineColor(list.first().colorHex), list, repo.isCircular(line))?.let { ls += it }
         }
         // 같은 열차로 이어지는 곳 (6호선 응암순환)
         for ((a, b) in repo.continuations) {
-            ls += MapLine(a.shortLine, parseLineColor(a.colorHex), floatArrayOf(wx(a.lng), wx(b.lng)), floatArrayOf(wy(a.lat), wy(b.lat)), false)
+            makeLine(a.shortLine, parseLineColor(a.colorHex), listOf(a, b), false)?.let { ls += it }
         }
         lines = ls
+        if (schem != null) assignSlots(ls)
 
         val st = ArrayList<MapStop>()
         for ((name, group) in repo.stations.groupBy { it.cleanName }) {
@@ -115,9 +212,7 @@ internal class NetworkModel(repo: StationRepository) {
             }
             for (c in clusters) {
                 val fam = c.map { it.shortLine }.distinct().sortedBy { StationRepository.familyRank(it) }
-                val stop = MapStop(
-                    name, c.map { wx(it.lng) }.average().toFloat(), c.map { wy(it.lat) }.average().toFloat(), fam, c,
-                )
+                val stop = MapStop(name, fam, c, c.map { px(it) to py(it) })
                 st += stop
                 c.forEach { stopById[it.id] = stop }
             }
@@ -125,9 +220,44 @@ internal class NetworkModel(repo: StationRepository) {
         stops = st
     }
 
-    /** 한강 가운데 선 (미터 좌표) */
-    val riverXs = FloatArray(HAN_RIVER.size / 2) { wx(HAN_RIVER[it * 2]) }
-    val riverYs = FloatArray(HAN_RIVER.size / 2) { wy(HAN_RIVER[it * 2 + 1]) }
+    /** 여러 노선이 같은 두 역 사이를 같이 달리면 나란히 비켜 그리도록 칸을 나눔 */
+    private fun assignSlots(ls: List<MapLine>) {
+        fun key(x: Float, y: Float) = (Math.round(x).toLong() shl 32) xor (Math.round(y).toLong() and 0xffffffffL)
+        val famsOf = HashMap<Pair<Long, Long>, MutableSet<String>>()
+        fun edges(l: MapLine): List<Pair<Long, Long>> {
+            val n = l.xs.size
+            val segs = if (l.closed) n else n - 1
+            return List(segs) { i ->
+                val j = (i + 1) % n
+                key(l.xs[i], l.ys[i]) to key(l.xs[j], l.ys[j])
+            }
+        }
+        fun canon(e: Pair<Long, Long>) = if (e.first <= e.second) e else e.second to e.first
+        for (l in ls) for (e in edges(l)) famsOf.getOrPut(canon(e)) { HashSet() } += l.family
+        for (l in ls) {
+            val es = edges(l)
+            if (es.none { (famsOf[canon(it)]?.size ?: 1) > 1 }) continue
+            l.slots = FloatArray(es.size) { i ->
+                val e = es[i]
+                val fams = famsOf[canon(e)]!!.sortedBy { StationRepository.familyRank(it) }
+                if (fams.size < 2) 0f
+                else {
+                    val v = fams.indexOf(l.family) - (fams.size - 1) / 2f
+                    if (e.first <= e.second) v else -v
+                }
+            }
+        }
+    }
+
+    /** 한 화면에 다 보일 만한 크기 (가장 작게 줄였을 때) / 처음 열 때 보이는 폭 */
+    val span: Float = if (schematic) 50_000f else 160_000f
+    val startSpan: Float = if (schematic) 15_000f else 20_000f
+    /** 한강 띠 두께 */
+    val riverWidth: Float = if (schematic) 620f else 950f
+
+    /** 한강 가운데 선 */
+    val riverXs: FloatArray = schem?.riverXs ?: FloatArray(HAN_RIVER.size / 2) { wx(HAN_RIVER[it * 2]) }
+    val riverYs: FloatArray = schem?.riverYs ?: FloatArray(HAN_RIVER.size / 2) { wy(HAN_RIVER[it * 2 + 1]) }
 
     fun stopOf(s: Station): MapStop? = stopById[s.id]
 
@@ -144,7 +274,7 @@ internal class NetworkModel(repo: StationRepository) {
 // ───────────────────────── 전체 노선도 ─────────────────────────
 
 /**
- * 수도권 전체 노선도 (실제 위치 기준).
+ * 수도권 전체 노선도. [schematic]이면 반듯하게 다시 그린 노선도, 아니면 실제 위치 지도.
  * - 두 손가락으로 확대·이동, 두 번 누르면 확대, 역을 누르면 자세히
  * - 흰 동그라미 = 갈아타는 역, 파란 띠 = 한강
  * - 목적지가 있으면 경로를 굵게, 환승역에 '환승' 표시
@@ -153,6 +283,7 @@ internal class NetworkModel(repo: StationRepository) {
 @Composable
 fun NetworkMapView(
     repo: StationRepository,
+    schematic: Boolean,
     pad: PaddingValues,
     liveStation: Station?,
     destination: String?,
@@ -160,7 +291,8 @@ fun NetworkMapView(
     header: @Composable () -> Unit,
     onPick: (Station) -> Unit,
 ) {
-    val model = remember(repo) { NetworkModel(repo) }
+    val ctx = LocalContext.current
+    val model = remember(repo, schematic) { NetworkModel(repo, if (schematic) SchematicLayout.get(ctx) else null) }
     val density = LocalDensity.current
     // 역 이름은 휴대폰 기본 글자 붓(Paint)으로 직접 그림: 테두리(바탕색) → 글자, 지도 앱들이 쓰는 방식
     val labelPaint = remember {
@@ -184,7 +316,7 @@ fun NetworkMapView(
     val buttonsPx = with(density) { 76.dp.toPx() }
 
     // 화면 크기에 맞춘 확대 한계 (제스처 안에서도 늘 지금 크기로 계산)
-    fun minScale() = if (size.width > 0) size.width / 160_000f else 0.001f
+    fun minScale() = if (size.width > 0) size.width / model.span else 0.001f
     fun maxScale() = if (size.width > 0) size.width / 1_200f else 1f
 
     val routeStops: List<Pair<MapStop, Int>> = remember(plan) {
@@ -240,7 +372,7 @@ fun NetworkMapView(
     LaunchedEffect(size, plan, topH, botH) {
         if (size.width == 0 || topH == 0) return@LaunchedEffect
         if (scale == 0f) {
-            scale = size.width / 20_000f
+            scale = size.width / model.startSpan
             val focus = liveStop ?: destStop
             if (plan != null && !plan.isArrived) fitRoute() else centerOn(focus?.x ?: 0f, focus?.y ?: 0f)
         }
@@ -296,7 +428,9 @@ fun NetworkMapView(
         ) {
             if (scale <= 0f) return@Canvas
             val kmDp = 1000f * scale / density.density
-            val lineW = (scale * 140f).coerceIn(3.5.dp.toPx(), 9.dp.toPx())
+            // 반듯한 노선도를 멀리서 볼 때는 선·동그라미를 가늘게 (역이 촘촘해서 뭉치지 않게)
+            val small = model.schematic && kmDp < FAR_KM_DP * 2.5f
+            val lineW = (scale * 140f).coerceIn((if (small) 2.2f else 3.5f).dp.toPx(), 9.dp.toPx())
             val casing = lineW + 3.dp.toPx()
             val routeOn = plan != null && !plan.isArrived && highlight == null
 
@@ -304,10 +438,26 @@ fun NetworkMapView(
             fun sy(y: Float) = y * scale + offset.y
 
             // 0) 한강
-            drawSmooth(model.riverXs, model.riverYs, false, ::sx, ::sy, river, max(scale * 950f, 10.dp.toPx()))
+            drawSmooth(model.riverXs, model.riverYs, false, ::sx, ::sy, river, max(scale * model.riverWidth, 10.dp.toPx()))
 
-            // 1) 노선 선: 바탕색 테두리를 먼저 깔아서 선이 겹치는 곳이 또렷하게
-            for (l in model.lines) {
+            // 1) 노선 선
+            if (model.schematic) {
+                // 반듯한 노선도: 곧은 선 + 둥근 꺾임, 같이 달리는 노선은 나란히
+                val corner = 7.dp.toPx()
+                val gapUnit = lineW * 1.08f
+                val dimA = if (highlight != null) 0.16f else 0.3f
+                fun isDim(l: MapLine) = (highlight != null && l.family != highlight) || (highlight == null && routeOn)
+                for (l in model.lines) if (isDim(l)) {
+                    drawStraight(l.xs, l.ys, l.slots, l.closed, ::sx, ::sy, l.color.copy(alpha = dimA), lineW * 0.8f, gapUnit, corner)
+                }
+                // 테두리를 전부 먼저 깔고 → 색 선 (나란한 선끼리 끊기지 않게)
+                for (l in model.lines) if (!isDim(l)) {
+                    drawStraight(l.xs, l.ys, l.slots, l.closed, ::sx, ::sy, bg, casing, gapUnit, corner)
+                }
+                for (l in model.lines) if (!isDim(l)) {
+                    drawStraight(l.xs, l.ys, l.slots, l.closed, ::sx, ::sy, l.color, lineW, gapUnit, corner)
+                }
+            } else for (l in model.lines) {
                 val dim = (highlight != null && l.family != highlight) || (highlight == null && routeOn)
                 if (dim) {
                     drawSmooth(l.xs, l.ys, l.closed, ::sx, ::sy, l.color.copy(alpha = if (highlight != null) 0.16f else 0.3f), lineW * 0.8f)
@@ -323,8 +473,14 @@ fun NetworkMapView(
                     if (pts.size < 2) continue
                     val xs = FloatArray(pts.size) { pts[it].x }
                     val ys = FloatArray(pts.size) { pts[it].y }
-                    drawSmooth(xs, ys, false, ::sx, ::sy, if (light) Color.White else bg, lineW * 1.8f + 4.dp.toPx())
-                    drawSmooth(xs, ys, false, ::sx, ::sy, parseLineColor(seg.colorHex), lineW * 1.8f)
+                    if (model.schematic) {
+                        val corner = 7.dp.toPx()
+                        drawStraight(xs, ys, null, false, ::sx, ::sy, if (light) Color.White else bg, lineW * 1.8f + 4.dp.toPx(), 0f, corner)
+                        drawStraight(xs, ys, null, false, ::sx, ::sy, parseLineColor(seg.colorHex), lineW * 1.8f, 0f, corner)
+                    } else {
+                        drawSmooth(xs, ys, false, ::sx, ::sy, if (light) Color.White else bg, lineW * 1.8f + 4.dp.toPx())
+                        drawSmooth(xs, ys, false, ::sx, ::sy, parseLineColor(seg.colorHex), lineW * 1.8f)
+                    }
                 }
             }
 
@@ -333,6 +489,8 @@ fun NetworkMapView(
             val vis = Rect(-margin, -margin, size.width + margin, size.height + margin)
             val showDots = kmDp >= DETAIL_KM_DP
             val routeSet = routeStops.map { it.first }.toHashSet()
+            // 역 표시 자리 (이름이 역 동그라미를 덮지 않게)
+            val marks = ArrayList<Rect>()
             for (s in model.stops) {
                 val p = Offset(sx(s.x), sy(s.y))
                 if (!vis.contains(p)) continue
@@ -343,16 +501,34 @@ fun NetworkMapView(
                     else -> false
                 }
                 if (s.isTransfer) {
-                    // 환승역: 흰 동그라미 + 진한 테두리 (지하철 노선도 모양)
-                    val r = lineW * 0.95f + 2.5.dp.toPx()
+                    // 환승역: 노선마다 실제 역 자리에 흰 동그라미, 서로 떨어져 있으면 알약 모양으로 이음 (선 위에 정확히)
+                    val r = lineW * 0.9f + (if (small) 0.8f else 2f).dp.toPx()
                     val a = if (dim) 0.35f else 1f
-                    drawCircle(Color(0xFF111827).copy(alpha = a), r + 2.dp.toPx(), p)
-                    drawCircle(Color.White.copy(alpha = a), r, p)
+                    val dark = Color(0xFF111827).copy(alpha = a)
+                    val white = Color.White.copy(alpha = a)
+                    val ring = (if (small) 1.2f else 2f).dp.toPx()
+                    if (model.schematic) for (k in s.pxs.indices) {
+                        marks += Rect(Offset(sx(s.pxs[k]), sy(s.pys[k])), r + ring * 0.5f)
+                    }
+                    for (k in 1 until s.pxs.size) {
+                        val p0 = Offset(sx(s.pxs[k - 1]), sy(s.pys[k - 1]))
+                        val p1 = Offset(sx(s.pxs[k]), sy(s.pys[k]))
+                        drawLine(dark, p0, p1, strokeWidth = (r + ring) * 2, cap = StrokeCap.Round)
+                    }
+                    for (k in s.pxs.indices) drawCircle(dark, r + ring, Offset(sx(s.pxs[k]), sy(s.pys[k])))
+                    for (k in 1 until s.pxs.size) {
+                        val p0 = Offset(sx(s.pxs[k - 1]), sy(s.pys[k - 1]))
+                        val p1 = Offset(sx(s.pxs[k]), sy(s.pys[k]))
+                        drawLine(white, p0, p1, strokeWidth = r * 2, cap = StrokeCap.Round)
+                    }
+                    for (k in s.pxs.indices) drawCircle(white, r, Offset(sx(s.pxs[k]), sy(s.pys[k])))
                 } else if (showDots || (highlight != null && relevant && kmDp >= MID_KM_DP)) {
                     val c = parseLineColor(s.stations.first().colorHex)
                     val r = lineW * 0.5f + 1.dp.toPx()
-                    drawCircle(Color.White.copy(alpha = if (dim) 0.35f else 1f), r, p)
-                    drawCircle(c.copy(alpha = if (dim) 0.3f else 1f), r, p, style = Stroke(1.8.dp.toPx()))
+                    val q = Offset(sx(s.pxs.firstOrNull() ?: s.x), sy(s.pys.firstOrNull() ?: s.y))
+                    if (model.schematic) marks += Rect(q, r)
+                    drawCircle(Color.White.copy(alpha = if (dim) 0.35f else 1f), r, q)
+                    drawCircle(c.copy(alpha = if (dim) 0.3f else 1f), r, q, style = Stroke(1.8.dp.toPx()))
                 }
             }
             // 지금 역 · 목적지 고리
@@ -441,6 +617,8 @@ fun NetworkMapView(
             } else {
                 destStop?.let { s -> if (s !== liveStop && inView(s)) place(s, "목적지 ${s.name}", 2, gap, amber) }
             }
+            // 나머지 이름은 역 동그라미를 덮지 않게
+            placed += marks
             // 다음: 갈아타는 역 (노선 많은 역부터)
             if (kmDp >= FAR_KM_DP) {
                 val trans = model.stops.filter { it.isTransfer && it !== liveStop && it !== destStop && it !in routeSet }
@@ -537,10 +715,10 @@ fun NetworkMapView(
             MapButton("📍") {
                 val f = liveStop ?: destStop
                 if (f != null) {
-                    scale = max(scale, size.width / 12_000f).coerceIn(minScale(), maxScale())
+                    scale = max(scale, size.width / (model.startSpan * 0.6f)).coerceIn(minScale(), maxScale())
                     centerOn(f.x, f.y)
                 } else {
-                    scale = (size.width / 20_000f).coerceIn(minScale(), maxScale())
+                    scale = (size.width / model.startSpan).coerceIn(minScale(), maxScale())
                     centerOn(0f, 0f)
                 }
             }
@@ -686,6 +864,87 @@ private fun DrawScope.drawSmooth(
 }
 
 private const val TENSION = 1f / 6f
+
+/**
+ * 반듯한 노선도용 선: 역과 역 사이는 곧게, 꺾이는 곳만 둥글게.
+ * [slots]가 있으면 구간마다 옆으로 [unit] × 칸 수만큼 비켜서 (같이 달리는 노선과 나란히) 그림.
+ */
+private fun DrawScope.drawStraight(
+    xs: FloatArray, ys: FloatArray, slots: FloatArray?, closed: Boolean,
+    sx: (Float) -> Float, sy: (Float) -> Float, color: Color, width: Float, unit: Float, corner: Float,
+) {
+    val n = xs.size
+    if (color.alpha <= 0f || n < 2) return
+    val px = FloatArray(n) { sx(xs[it]) }
+    val py = FloatArray(n) { sy(ys[it]) }
+    val segs = if (closed) n else n - 1
+    // 구간마다 방향(단위)과 옆 방향
+    val dx = FloatArray(segs)
+    val dy = FloatArray(segs)
+    for (i in 0 until segs) {
+        val j = (i + 1) % n
+        val l = hypot(px[j] - px[i], py[j] - py[i]).coerceAtLeast(0.001f)
+        dx[i] = (px[j] - px[i]) / l
+        dy[i] = (py[j] - py[i]) / l
+    }
+    if (slots != null && unit > 0f) {
+        val ox = FloatArray(n)
+        val oy = FloatArray(n)
+        for (v in 0 until n) {
+            val prev = if (v > 0) v - 1 else if (closed) segs - 1 else -1
+            val next = if (v < segs) v else -1
+            if (prev >= 0 && next >= 0) {
+                val s1 = slots[prev] * unit
+                val s2 = slots[next] * unit
+                val n1x = -dy[prev]; val n1y = dx[prev]
+                val n2x = -dy[next]; val n2y = dx[next]
+                val dot = n1x * n2x + n1y * n2y
+                if (s1 == s2 && dot > -0.3f) {
+                    // 같은 칸: 꺾이는 곳에서도 간격이 일정하게 (모서리 맞춤)
+                    val k = s1 / (1f + dot)
+                    ox[v] = (n1x + n2x) * k; oy[v] = (n1y + n2y) * k
+                } else {
+                    ox[v] = (n1x * s1 + n2x * s2) / 2f; oy[v] = (n1y * s1 + n2y * s2) / 2f
+                }
+            } else {
+                val sgi = if (prev >= 0) prev else next
+                val so = slots[sgi] * unit
+                ox[v] = -dy[sgi] * so; oy[v] = dx[sgi] * so
+            }
+        }
+        for (v in 0 until n) { px[v] += ox[v]; py[v] += oy[v] }
+        for (i in 0 until segs) {
+            val j = (i + 1) % n
+            val l = hypot(px[j] - px[i], py[j] - py[i]).coerceAtLeast(0.001f)
+            dx[i] = (px[j] - px[i]) / l
+            dy[i] = (py[j] - py[i]) / l
+        }
+    }
+    fun segLen(i: Int): Float { val j = (i + 1) % n; return hypot(px[j] - px[i], py[j] - py[i]) }
+    val path = Path()
+    /** v번째 점의 꺾임을 둥글게 (들어오는 구간 a, 나가는 구간 b) */
+    fun cornerAt(v: Int, a: Int, b: Int) {
+        val cross = dx[a] * dy[b] - dy[a] * dx[b]
+        val dot = dx[a] * dx[b] + dy[a] * dy[b]
+        if (kotlin.math.abs(cross) < 0.02f && dot > 0f) { path.lineTo(px[v], py[v]); return }
+        val r = min(corner, min(segLen(a), segLen(b)) * 0.35f)
+        path.lineTo(px[v] - dx[a] * r, py[v] - dy[a] * r)
+        path.quadraticTo(px[v], py[v], px[v] + dx[b] * r, py[v] + dy[b] * r)
+    }
+    if (closed) {
+        // 마지막 구간 가운데에서 시작해서 한 바퀴
+        val m0x = (px[n - 1] + px[0]) / 2f
+        val m0y = (py[n - 1] + py[0]) / 2f
+        path.moveTo(m0x, m0y)
+        for (v in 0 until n) cornerAt(v, if (v == 0) segs - 1 else v - 1, v)
+        path.close()
+    } else {
+        path.moveTo(px[0], py[0])
+        for (v in 1 until n - 1) cornerAt(v, v - 1, v)
+        path.lineTo(px[n - 1], py[n - 1])
+    }
+    drawPath(path, color, style = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round))
+}
 
 @Composable
 private fun MapChip(label: String, colorHex: String?, on: Boolean, onClick: () -> Unit) {
