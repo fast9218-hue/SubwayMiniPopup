@@ -333,11 +333,13 @@ class OverlayController(
         val lineColor = parseColor(s.lineColorHex, Color.parseColor("#475569"))
 
         val badgeName = when {
+            s.isBus -> "🚌 ${s.shortLine}"
             s.shortLine.isEmpty() -> "자동"
             collapsed -> StationRepository.familyShortLabel(s.shortLine)
             else -> s.shortLine
         }
         tvBadge.text = badgeName + when {
+            s.isBus -> ""
             s.isLocked -> " 🔒"
             collapsed -> ""
             else -> " ▾"
@@ -354,7 +356,7 @@ class OverlayController(
         btnTts.text = if (ttsOn) "🔊" else "🔇"
 
         val cur = s.currentStation
-        val curName = cur?.name ?: if (s.isOutOfRange) "역 밖" else "탐색 중"
+        val curName = cur?.name ?: if (s.isOutOfRange) (if (s.isBus) "노선 밖" else "역 밖") else "탐색 중"
         val nextName = s.nextStation?.name ?: when {
             cur == null -> ""
             s.directionLabel.contains("확인") -> "?"
@@ -390,11 +392,11 @@ class OverlayController(
         if (dest != null && !s.isPreviewMode) {
             tvDest.visibility = View.VISIBLE
             tvDest.text = if (collapsed && s.alertLevel == DestinationAlertLevel.NONE && s.remainingStops != null) {
-                "🎯 $dest ${s.remainingStops}역" +
+                "🎯 $dest ${s.remainingStops}${s.stopUnit}" +
                     (s.etaText?.let { " · $it 도착" } ?: "") +
                     if (s.isEstimated) " (추정)" else ""
             } else if (s.alertLevel == DestinationAlertLevel.NONE && s.remainingStops != null) {
-                "🎯 ${dest}까지 ${s.remainingStops}역" +
+                "🎯 ${dest}까지 ${s.remainingStops}${s.stopUnit}" +
                     (s.remainingMinutes?.let { " · ${it}분" } ?: "") +
                     (s.etaText?.let { " · $it" } ?: "") +
                     if (s.isEstimated) " (추정)" else ""
@@ -438,6 +440,7 @@ class OverlayController(
         // 상태 줄 (목적지 줄과 겹치지 않을 때만)
         val statusText = when {
             s.isPreviewMode -> s.statusMessage
+            s.isBus -> if (s.alertLevel == DestinationAlertLevel.NONE || dest == null) s.statusMessage else ""
             s.isOutOfRange -> s.statusMessage
             dest == null -> s.statusMessage
             s.lastTrainNote != null -> s.lastTrainNote

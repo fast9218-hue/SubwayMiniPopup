@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.example.subwayminipopup.bus.BusRide
 import com.example.subwayminipopup.data.AppPrefs
 import com.example.subwayminipopup.data.Commute
 import com.example.subwayminipopup.service.Notifier
@@ -22,6 +23,7 @@ import com.example.subwayminipopup.service.SubwayOverlayService
 import com.example.subwayminipopup.ui.AppRoot
 import com.example.subwayminipopup.ui.SubwayPalette
 import com.example.subwayminipopup.ui.SubwayTheme
+import com.example.subwayminipopup.ui.startBusRide
 import com.example.subwayminipopup.widget.CommuteWidget
 
 class MainActivity : ComponentActivity() {
@@ -131,6 +133,13 @@ class MainActivity : ComponentActivity() {
             ACTION_QUICK_WORK -> Commute.Target.WORK
             ACTION_QUICK_HOME -> Commute.Target.HOME
             else -> Commute.byTime(System.currentTimeMillis())
+        }
+        // 버스로 출퇴근을 저장해 두었으면 버스 안내로
+        val busRide = BusRide.fromJsonString(if (target == Commute.Target.WORK) prefs.busCommuteWork else prefs.busCommuteHome)
+        if (busRide != null) {
+            Notifier.cancelBoarding(this)
+            if (startBusRide(this, prefs, busRide) && Settings.canDrawOverlays(this)) moveTaskToBack(true)
+            return
         }
         val dest = Commute.destinationFor(target, home, work)
         if (dest == null) {

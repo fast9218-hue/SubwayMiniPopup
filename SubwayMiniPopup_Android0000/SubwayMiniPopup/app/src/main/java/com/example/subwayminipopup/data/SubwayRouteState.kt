@@ -122,4 +122,14 @@ data class SubwayRouteState(
     /** 막차를 놓칠 수 있음 / 15분 안 */
     val lastTrainUrgent: Boolean = false,
     val statusMessage: String = "",
-)
+    /** 버스 타고 가는 중 (정류장·노선 번호로 표시) */
+    val isBus: Boolean = false,
+    /** 버스를 아직 기다리는 중 */
+    val busWaiting: Boolean = false,
+) {
+    /** 남은 정거장 단위: 지하철 '역', 버스 '정거장' */
+    val stopUnit: String get() = if (isBus) "정거장" else "역"
+
+    /** 역 이름 뒤에 붙이는 말: 지하철은 '역', 버스 정류장은 그대로 */
+    fun placeName(name: String): String = if (isBus) name else "${name}역"
+}

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.widget.RemoteViews
 import com.example.subwayminipopup.MainActivity
 import com.example.subwayminipopup.R
+import com.example.subwayminipopup.bus.BusRide
 import com.example.subwayminipopup.data.AppPrefs
 import com.example.subwayminipopup.data.SubwayRouteState
 
@@ -40,10 +41,12 @@ class CommuteWidget : AppWidgetProvider() {
         private fun statusText(s: SubwayRouteState?): String {
             val cur = s?.currentStation?.name ?: return "🚇 켜짐 · 위치 찾는 중"
             val dest = s.destinationName
+            val icon = if (s.isBus) "🚌${s.shortLine}" else "🚇"
             return when {
-                dest == null -> "🚇 지금 $cur"
-                s.remainingStops == null -> "🚇 $cur → 🎯 $dest"
-                else -> "🚇 $cur → 🎯 $dest ${s.remainingStops}역" + (s.etaText?.let { " · $it 도착" } ?: "")
+                s.isBus && s.busWaiting -> "$icon $cur 에서 기다리는 중"
+                dest == null -> "$icon 지금 $cur"
+                s.remainingStops == null -> "$icon $cur → 🎯 $dest"
+                else -> "$icon $cur → 🎯 $dest ${s.remainingStops}${s.stopUnit}" + (s.etaText?.let { " · $it 도착" } ?: "")
             }
         }
 
@@ -54,13 +57,15 @@ class CommuteWidget : AppWidgetProvider() {
             val prefs = AppPrefs(context)
             val home = prefs.homeStation
             val work = prefs.workStation
+            val busWork = BusRide.fromJsonString(prefs.busCommuteWork)
+            val busHome = BusRide.fromJsonString(prefs.busCommuteHome)
             val v = RemoteViews(context.packageName, R.layout.widget_commute)
             v.setTextViewText(
                 R.id.widget_status,
-                status ?: if (home == null || work == null) "누르면 앱에서 집·회사 역을 정해요" else "출근·퇴근을 누르면 바로 켜져요",
+                status ?: if ((home == null || work == null) && busWork == null && busHome == null) "누르면 앱에서 집·회사 역을 정해요" else "출근·퇴근을 누르면 바로 켜져요",
             )
-            v.setTextViewText(R.id.widget_work, "🏢 출근" + (work?.let { "\n$it" } ?: ""))
-            v.setTextViewText(R.id.widget_home, "🏠 퇴근" + (home?.let { "\n$it" } ?: ""))
+            v.setTextViewText(R.id.widget_work, "🏢 출근" + (busWork?.let { "\n🚌${it.route.name} ${it.alight.name}" } ?: work?.let { "\n$it" } ?: ""))
+            v.setTextViewText(R.id.widget_home, "🏠 퇴근" + (busHome?.let { "\n🚌${it.route.name} ${it.alight.name}" } ?: home?.let { "\n$it" } ?: ""))
             v.setOnClickPendingIntent(R.id.widget_work, activity(context, MainActivity.ACTION_QUICK_WORK, 11))
             v.setOnClickPendingIntent(R.id.widget_home, activity(context, MainActivity.ACTION_QUICK_HOME, 12))
             v.setOnClickPendingIntent(R.id.widget_stop, activity(context, MainActivity.ACTION_QUICK_STOP, 13))

@@ -78,11 +78,11 @@ object Notifier {
     fun buildLive(ctx: Context, s: SubwayRouteState?, screenLocked: Boolean, simulating: Boolean): Notification {
         val cur = s?.currentStation
         val next = s?.nextStation
-        val tag = s?.shortLine?.takeIf { it.isNotEmpty() }?.let { "[$it] " } ?: ""
+        val tag = s?.shortLine?.takeIf { it.isNotEmpty() }?.let { if (s.isBus) "[🚌$it] " else "[$it] " } ?: ""
         val title = when {
             s == null -> "지하철 위치 추적 준비 중…"
             cur != null && next != null -> "$tag${cur.name} ▸ ${next.name}"
-            cur != null -> "$tag${cur.name}역"
+            cur != null -> tag + s.placeName(cur.name)
             else -> "지하철 다음역"
         }
         val lines = ArrayList<String>()
@@ -90,13 +90,14 @@ object Notifier {
             val dest = s.destinationName
             if (dest != null && s.remainingStops != null && s.alertLevel == com.example.subwayminipopup.data.DestinationAlertLevel.NONE) {
                 lines.add(
-                    "🎯 ${dest}까지 ${s.remainingStops}역" +
+                    "🎯 ${dest}까지 ${s.remainingStops}${s.stopUnit}" +
                         (s.remainingMinutes?.let { " · 약 ${it}분" } ?: "") +
                         (s.etaText?.let { " · $it 도착" } ?: "")
                 )
             } else if (s.statusMessage.isNotEmpty()) {
                 lines.add(s.statusMessage)
             }
+            if (s.isBus && s.busWaiting && s.statusMessage.isNotEmpty() && lines.firstOrNull() != s.statusMessage) lines.add(0, s.statusMessage)
             if (s.nextTransferStation != null && (s.stopsToTransfer ?: 0) > 0) {
                 lines.add(
                     "🔁 ${s.stopsToTransfer}역 후 ${s.nextTransferStation} → ${s.nextTransferLine ?: ""}" +

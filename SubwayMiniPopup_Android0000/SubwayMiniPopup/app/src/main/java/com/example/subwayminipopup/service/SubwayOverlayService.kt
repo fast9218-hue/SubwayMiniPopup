@@ -36,7 +36,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.example.subwayminipopup.bus.BusApi
+import com.example.subwayminipopup.bus.BusRide
+import com.example.subwayminipopup.bus.BusRideTracker
 import com.example.subwayminipopup.data.AppPrefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import com.example.subwayminipopup.data.Commute
 import com.example.subwayminipopup.data.TripExtras
 import com.example.subwayminipopup.data.DestinationAlertLevel
@@ -75,6 +83,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         /** 출퇴근 자동: 켜고 첫 위치로 집/회사 중 목적지 다시 고름 */
         const val ACTION_START_COMMUTE = "com.example.subwayminipopup.START_COMMUTE"
         const val ACTION_STOP = "com.example.subwayminipopup.STOP"
+        /** 버스 타고 가기 시작 (탈 버스·정류장은 AppPrefs.busRide에 미리 저장) */
+        const val ACTION_START_BUS = "com.example.subwayminipopup.START_BUS"
+        /** 버스 안내만 끝내고 지하철 안내로 */
+        const val ACTION_STOP_BUS = "com.example.subwayminipopup.STOP_BUS"
         const val ACTION_SET_LINE = "com.example.subwayminipopup.SET_LINE"
         const val ACTION_SET_DESTINATION = "com.example.subwayminipopup.SET_DESTINATION"
         const val ACTION_SET_STYLE = "com.example.subwayminipopup.SET_STYLE"
@@ -114,7 +126,9 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 ACTION_SET_LINE -> i.putExtra(EXTRA_LINE, extra)
                 ACTION_SET_DESTINATION -> i.putExtra(EXTRA_DESTINATION, extra)
             }
-            if (action == ACTION_START || action == ACTION_START_SIMULATION || action == ACTION_START_AUTO || action == ACTION_START_COMMUTE) {
+            if (action == ACTION_START || action == ACTION_START_SIMULATION || action == ACTION_START_AUTO ||
+                action == ACTION_START_COMMUTE || action == ACTION_START_BUS
+            ) {
                 ContextCompat.startForegroundService(context, i)
             } else if (isRunning) {
                 context.startService(i)
@@ -161,6 +175,12 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     /** 출퇴근 자동: 첫 위치를 받으면 집/회사 중 목적지 다시 고르기 */
     private var pendingCommuteCheck = false
+
+    /** 버스 타고 가는 중이면 지하철 계산 대신 이걸로 */
+    private var bus: BusRideTracker? = null
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var busArrivalAt = 0L
+    private var busArrivalCount = 0
 
     private fun now() = System.currentTimeMillis()
 
@@ -215,9 +235,18 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         }
         when (intent?.action) {
             ACTION_STOP -> {
+                prefs.busRide = null
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_START_BUS -> {
+                ensureOverlay()
+                if (simulating) stopSimulation()
+                startBus()
+                startLocationUpdates()
+                Notifier.cancelBoarding(this)
+            }
+            ACTION_STOP_BUS -> stopBus()
             ACTION_SET_LINE -> applyLine(intent.getStringExtra(EXTRA_LINE) ?: AppPrefs.AUTO)
             ACTION_SET_DESTINATION -> applyDestination(intent.getStringExtra(EXTRA_DESTINATION))
             ACTION_SET_STYLE -> {
@@ -254,6 +283,13 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 if (intent?.action == ACTION_START_COMMUTE) pendingCommuteCheck = true
                 ensureOverlay()
                 if (simulating) stopSimulation()
+                when {
+                    // 시스템이 다시 살렸는데 버스 타던 중이었으면 이어서
+                    intent?.action == null && prefs.busRide != null && bus == null -> startBus()
+                    // 지하철을 직접 켠 경우에만 버스 안내를 끝냄 (탑승 감지 자동 켜기는 버스에서도 와서 무시)
+                    (intent?.action == ACTION_START || intent?.action == ACTION_START_COMMUTE) && bus != null ->
+                        stopBus(publishSubway = false)
+                }
                 startLocationUpdates()
                 Notifier.cancelBoarding(this)
             }
@@ -269,6 +305,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         LiveStore.simulating = false
         simulating = false
         handler.removeCallbacksAndMessages(null)
+        io.cancel()
         stopLocationUpdates()
         stopMotion()
         CommuteWidget.pushState(this, null, running = false)
@@ -372,6 +409,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             bearingDeg = if (loc.hasBearing()) loc.bearing else null,
             accuracyM = if (loc.hasAccuracy()) loc.accuracy else null,
         )
+        bus?.let { b ->
+            publish(b.onFix(fix))
+            return
+        }
         if (pendingCommuteCheck) {
             pendingCommuteCheck = false
             val home = prefs.homeStation
@@ -392,7 +433,11 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private val tickRunnable = object : Runnable {
         override fun run() {
             restoreOverlayIfNeeded()
-            if (!simulating) {
+            val b = bus
+            if (b != null) {
+                b.tick(now())?.let { publish(it) }
+                fetchBusArrival(b)
+            } else if (!simulating) {
                 engine.onMotionStatus(detector.isMoving, detector.lastSampleMs)
                 engine.tick(now())?.let { publish(it) }
             }
@@ -422,8 +467,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private fun publish(s: SubwayRouteState) {
         state = s
         LiveStore.state = s
-        val shown = if (previewOffset != 0) engine.previewState(s, previewOffset) else s
-        overlay?.render(shown, prefs.alertTts)
+        overlay?.render(previewOf(s), prefs.alertTts)
         updateNotification(s)
         handleAlert(s)
         handleLastTrain(s)
@@ -548,6 +592,11 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     private fun desiredInterval(s: SubwayRouteState): Long {
         if (!prefs.batterySaver || simulating) return INTERVAL_NEAR_MS
+        if (s.isBus) return when {
+            s.busWaiting -> INTERVAL_FREE_MS
+            s.alertLevel != DestinationAlertLevel.NONE || (s.remainingStops ?: 99) <= 3 -> INTERVAL_NEAR_MS
+            else -> INTERVAL_SEARCH_MS
+        }
         val near = s.alertLevel != DestinationAlertLevel.NONE || s.likelyAtDestination ||
             (s.remainingStops ?: Int.MAX_VALUE) <= 3 || (s.stopsToTransfer ?: Int.MAX_VALUE) <= 2
         val longStill = motionSensor != null && !detector.isMoving && detector.stateSinceMs > 0 &&
@@ -576,6 +625,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     }
 
     private fun alertTexts(s: SubwayRouteState): Pair<String, String> {
+        if (s.isBus) return busAlertTexts(s)
         val dest = s.destinationName ?: ""
         val est = if (s.isEstimated) " (신호가 끊겨 시간으로 추정한 위치예요)" else ""
         val door = s.fastTransferDoor?.let { " · 빠른환승 $it" } ?: ""
@@ -603,7 +653,37 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         }
     }
 
+    private fun busAlertTexts(s: SubwayRouteState): Pair<String, String> {
+        val dest = s.destinationName ?: ""
+        val bus = "${s.shortLine}번"
+        return when (s.alertLevel) {
+            DestinationAlertLevel.APPROACHING -> {
+                val n = s.remainingStops ?: 0
+                if (n <= 1) "🔔 다음 정류장에서 내려요" to "다음 정류장이 $dest 입니다. 하차 벨을 누르세요. ($bus)"
+                else "🔔 ${n}정거장 뒤 $dest" to "내릴 준비를 하세요. ($bus)"
+            }
+            DestinationAlertLevel.ARRIVED -> "🎯 $dest 도착!" to "지금 내리세요. ($bus)"
+            DestinationAlertLevel.PASSED -> "⚠️ 내릴 곳을 지나쳤어요" to "$dest 을(를) 지나쳤습니다. 다음 정류장에서 내리세요."
+            else -> "" to ""
+        }
+    }
+
+    private fun busSpokenText(s: SubwayRouteState): String {
+        val dest = s.destinationName ?: ""
+        return when (s.alertLevel) {
+            DestinationAlertLevel.APPROACHING -> {
+                val n = s.remainingStops ?: 0
+                if (n <= 1) "다음 정류장은 내리실 $dest 입니다. 하차 벨을 눌러 주세요."
+                else "${n}정거장 뒤에 $dest 에서 내립니다. 내리실 준비를 하세요."
+            }
+            DestinationAlertLevel.ARRIVED -> "이번 정류장은 $dest 입니다. 지금 내리세요."
+            DestinationAlertLevel.PASSED -> "내릴 정류장인 $dest 을 지나쳤습니다. 다음 정류장에서 내리세요."
+            else -> ""
+        }
+    }
+
     private fun spokenText(s: SubwayRouteState): String {
+        if (s.isBus) return busSpokenText(s)
         val dest = s.destinationName ?: ""
         val bound = s.nextTransferBound?.let { " $it" } ?: ""
         val door = s.fastTransferDoor?.let { " 빠른 환승은 ${it.replace("-", "다시")}번 문입니다." } ?: ""
@@ -629,6 +709,14 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private fun announceStation(s: SubwayRouteState) {
         if (!prefs.announceEachStation || s.isPreviewMode || s.isEstimated) return
         val cur = s.currentStation ?: return
+        if (s.isBus) {
+            if (s.busWaiting || s.distanceMeters > 60 || cur.id == lastAnnouncedStationId) return
+            lastAnnouncedStationId = cur.id
+            if (s.alertLevel != DestinationAlertLevel.NONE) return
+            val nx = s.nextStation?.let { " 다음 정류장은 ${it.name} 입니다." } ?: ""
+            speak("이번 정류장은 ${cur.name} 입니다.$nx", "bst_${cur.id}", flush = false)
+            return
+        }
         if (s.distanceMeters > SubwayRouteEngine.ARRIVAL_RADIUS_M || cur.id == lastAnnouncedStationId) return
         lastAnnouncedStationId = cur.id
         if (s.alertLevel != DestinationAlertLevel.NONE) return // 알림 음성이 우선
@@ -677,7 +765,62 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     // ───────────────────────── 팝업 조작 ─────────────────────────
 
-    override fun onPickLine(key: String) = applyLine(key)
+    override fun onPickLine(key: String) {
+        // 버스 타는 중에 호선을 고르면 지하철 안내로 돌아감
+        if (bus != null) stopBus(publishSubway = false)
+        applyLine(key)
+    }
+
+    /** 미리보기(역 이름 줄을 민 경우)면 그 모양으로 */
+    private fun previewOf(s: SubwayRouteState): SubwayRouteState = when {
+        previewOffset == 0 -> s
+        bus != null -> bus!!.previewState(s, previewOffset)
+        else -> engine.previewState(s, previewOffset)
+    }
+
+    // ───────────────────────── 버스 ─────────────────────────
+
+    private fun startBus() {
+        val ride = BusRide.fromJsonString(prefs.busRide) ?: return
+        bus = BusRideTracker(ride, prefs.alertStopsBefore)
+        busArrivalAt = 0L
+        busArrivalCount = 0
+        previewOffset = 0
+        firedAlertKeys.clear()
+        lastAnnouncedStationId = null
+        stopMotion()
+        publish(bus!!.state(now()))
+        fetchBusArrival(bus!!)
+    }
+
+    private fun stopBus(publishSubway: Boolean = true) {
+        bus = null
+        prefs.busRide = null
+        previewOffset = 0
+        firedAlertKeys.clear()
+        if (prefs.motionCounting) startMotion()
+        if (publishSubway) {
+            publish(engine.recompute(now()) ?: SubwayRouteState(statusMessage = "지하철 안내로 돌아왔어요 · 위치 수신 대기 중"))
+        }
+    }
+
+    /** 버스를 기다리는 동안 30초마다 '몇 분 뒤 오는지' (최대 40번) */
+    private fun fetchBusArrival(b: BusRideTracker) {
+        if (!b.isWaiting || busArrivalCount >= 40) return
+        val key = prefs.busApiKey
+        if (key.isBlank() || now() - busArrivalAt < 30_000L) return
+        busArrivalAt = now()
+        busArrivalCount++
+        io.launch {
+            val text = runCatching { BusApi(key).arrivalFor(b.ride.board, b.ride.route) }.getOrNull()
+            handler.post {
+                if (bus === b && b.isWaiting && text != b.waitingInfo) {
+                    b.waitingInfo = text
+                    publish(b.state(now()))
+                }
+            }
+        }
+    }
 
     private fun applyLine(key: String) {
         prefs.selectedLine = key
@@ -707,17 +850,21 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     }
 
     override fun onReverse() {
+        if (bus != null) return
         previewOffset = 0
         firedAlertKeys.keys.removeAll { it.startsWith("WRONG") || it.startsWith("PASSED") }
         engine.reverseDirection(now())?.let { publish(it) }
     }
 
-    override fun onClose() = stopSelf()
+    override fun onClose() {
+        prefs.busRide = null
+        stopSelf()
+    }
 
     override fun onToggleTts() {
         val on = !prefs.alertTts
         prefs.alertTts = on
-        state?.let { overlay?.render(if (previewOffset != 0) engine.previewState(it, previewOffset) else it, on) }
+        state?.let { overlay?.render(previewOf(it), on) }
         if (on) speak("음성 안내를 켰습니다.", "tts_on", flush = true) else tts?.stop()
     }
 
@@ -731,7 +878,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         previewOffset += offset
         handler.removeCallbacks(previewReset)
         if (previewOffset != 0) handler.postDelayed(previewReset, PREVIEW_RESET_MS)
-        overlay?.render(if (previewOffset != 0) engine.previewState(base, previewOffset) else base, prefs.alertTts)
+        overlay?.render(previewOf(base), prefs.alertTts)
     }
 
     override fun onPreviewReset() {

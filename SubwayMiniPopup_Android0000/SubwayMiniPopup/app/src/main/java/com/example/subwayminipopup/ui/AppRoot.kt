@@ -33,9 +33,10 @@ private val TABS = listOf(
     Tab("🚇", "전광판"),
     Tab("🗺️", "노선도"),
     Tab("⏱️", "도착 정보"),
+    Tab("🚌", "버스"),
 )
 
-/** 앱 맨 바깥: 아래 탭(전광판 / 노선도 / 도착 정보) */
+/** 앱 맨 바깥: 아래 탭(전광판 / 노선도 / 도착 정보 / 버스) */
 @Composable
 fun AppRoot(
     fontScale: Float,
@@ -107,11 +108,12 @@ fun AppRoot(
                     onPickDestination = ::setDestination,
                     onOpenArrivals = { openArrivals(it) },
                 )
-                else -> ArrivalScreen(
+                2 -> ArrivalScreen(
                     pad = pad,
                     requested = arrivalRequest,
                     onRequestHandled = { arrivalRequest = null },
                 )
+                else -> BusScreen(pad = pad)
             }
         }
     }

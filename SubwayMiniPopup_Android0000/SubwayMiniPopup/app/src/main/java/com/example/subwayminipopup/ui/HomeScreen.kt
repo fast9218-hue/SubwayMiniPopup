@@ -310,6 +310,11 @@ fun HomeScreen(
 
     /** 출근(true)·퇴근(false): 목적지 정하고 바로 켜기 */
     fun goCommute(toWork: Boolean) {
+        // 버스 탭에서 버스 출퇴근을 저장했으면 그 버스로
+        com.example.subwayminipopup.bus.BusRide.fromJsonString(if (toWork) prefs.busCommuteWork else prefs.busCommuteHome)?.let { r ->
+            startBusRide(ctx, prefs, r)
+            return
+        }
         val dest = if (toWork) workStation else homeStation
         if (dest == null) {
             pickCommute = !toWork
@@ -414,6 +419,8 @@ fun HomeScreen(
                 item {
                     CommuteCard(
                         home = homeStation, work = workStation,
+                        busHome = com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteHome)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
+                        busWork = com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteWork)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
                         onGo = ::goCommute,
                         onSet = { pickCommute = it },
                     )
@@ -857,15 +864,18 @@ private fun LastTrainLine(info: LastTrainInfo) {
 
 /** 출퇴근 한 번에: 큰 출근/퇴근 버튼 + 집·회사 역 바꾸기 */
 @Composable
-private fun CommuteCard(home: String?, work: String?, onGo: (toWork: Boolean) -> Unit, onSet: (home: Boolean) -> Unit) {
+private fun CommuteCard(
+    home: String?, work: String?, busHome: String?, busWork: String?,
+    onGo: (toWork: Boolean) -> Unit, onSet: (home: Boolean) -> Unit,
+) {
     SectionCard("출퇴근 한 번에", accent = SubwayPalette.Green) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             CommuteButton(
-                "🏢 출근", work?.let { "${it}까지" } ?: "회사역 정하기",
+                "🏢 출근", busWork ?: work?.let { "${it}까지" } ?: "회사역 정하기",
                 listOf(Color(0xFF2563EB), Color(0xFF4F46E5)), Modifier.weight(1f),
             ) { onGo(true) }
             CommuteButton(
-                "🏠 퇴근", home?.let { "${it}까지" } ?: "집역 정하기",
+                "🏠 퇴근", busHome ?: home?.let { "${it}까지" } ?: "집역 정하기",
                 listOf(Color(0xFF059669), Color(0xFF0D9488)), Modifier.weight(1f),
             ) { onGo(false) }
         }
@@ -878,7 +888,8 @@ private fun CommuteCard(home: String?, work: String?, onGo: (toWork: Boolean) ->
             }
         }
         Text(
-            "바탕화면에 ‘지하철 다음역’ 위젯을 놓거나 앱 아이콘을 길게 누르면, 앱을 열지 않고도 출근·퇴근 안내를 바로 켤 수 있어요.",
+            "바탕화면에 ‘지하철 다음역’ 위젯을 놓거나 앱 아이콘을 길게 누르면, 앱을 열지 않고도 출근·퇴근 안내를 바로 켤 수 있어요. " +
+                "버스로 다니면 버스 탭에서 탈 곳·내릴 곳을 고르고 ‘출근으로 저장’을 누르세요.",
             style = MaterialTheme.typography.bodyMedium,
             color = SubwayPalette.SubText,
         )

@@ -293,7 +293,10 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
     val lineColor = parseLineColor(s.lineColorHex)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (s.shortLine.isNotEmpty()) {
+            if (s.isBus) {
+                BusBadge(s.shortLine, s.lineColorHex, 30.dp)
+                Spacer(Modifier.width(10.dp))
+            } else if (s.shortLine.isNotEmpty()) {
                 LineBadge(s.shortLine, s.lineColorHex, 30.dp)
                 Spacer(Modifier.width(10.dp))
             }
@@ -309,7 +312,8 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
                 s.isMotionCounted -> SubwayPalette.Purple to "정차 셈"
                 s.isEstimated -> SubwayPalette.Purple to "추정"
                 s.isSignalWeak -> SubwayPalette.Amber to "신호 약함"
-                s.isOutOfRange -> SubwayPalette.Amber to "역 밖"
+                s.isOutOfRange -> SubwayPalette.Amber to if (s.isBus) "노선 밖" else "역 밖"
+                s.isBus && s.busWaiting -> SubwayPalette.Sky to "기다리는 중"
                 else -> SubwayPalette.Green to "실시간"
             }
             StatusPill(dot, label)
@@ -329,7 +333,7 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
                         color = SubwayPalette.SubText,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatTile("${s.remainingStops}", "역", "남은 역", Modifier.weight(1f))
+                        StatTile("${s.remainingStops}", s.stopUnit, if (s.isBus) "남은 정거장" else "남은 역", Modifier.weight(1f))
                         StatTile(s.remainingMinutes?.toString() ?: "-", "분", "남은 시간", Modifier.weight(1f))
                         StatTile(s.etaText ?: "--:--", null, "도착 예정", Modifier.weight(1f))
                     }
@@ -337,6 +341,9 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
             }
             s.statusMessage.isNotEmpty() ->
                 Text(s.statusMessage, style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText)
+        }
+        if (s.isBus && s.alertLevel == DestinationAlertLevel.NONE && s.statusMessage.isNotEmpty() && dest != null && s.remainingStops != null) {
+            Text(s.statusMessage, style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText)
         }
 
         val tStation = s.nextTransferStation

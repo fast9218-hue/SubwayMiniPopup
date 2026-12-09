@@ -129,6 +129,32 @@ class AppPrefs(context: Context) {
         get() = sp.getInt("theme_mode", THEME_DARK).coerceIn(0, 2)
         set(v) = sp.edit().putInt("theme_mode", v.coerceIn(0, 2)).apply()
 
+    // ───────── 버스 ─────────
+
+    /** 공공데이터포털 인증키 (버스: 서울·경기·인천 같이 씀) */
+    var busApiKey: String
+        get() = sp.getString("bus_api_key", "").orEmpty()
+        set(v) = sp.edit().putString("bus_api_key", v.trim()).apply()
+
+    /** 지금 타고 가는 버스 (JSON). 없으면 지하철 안내 */
+    var busRide: String?
+        get() = sp.getString("bus_ride", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("bus_ride", v).apply()
+
+    /** 버스 즐겨찾기 (JSON 목록) */
+    var busFavorites: String
+        get() = sp.getString("bus_favorites", "[]") ?: "[]"
+        set(v) = sp.edit().putString("bus_favorites", v).apply()
+
+    /** 버스로 출근·퇴근 (저장해 두면 출근·퇴근 단추가 버스 안내로 켜짐) */
+    var busCommuteWork: String?
+        get() = sp.getString("bus_commute_work", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("bus_commute_work", v).apply()
+
+    var busCommuteHome: String?
+        get() = sp.getString("bus_commute_home", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("bus_commute_home", v).apply()
+
     var autoLaunch: Boolean
         get() = sp.getBoolean("auto_launch_enabled", true)
         set(v) = sp.edit().putBoolean("auto_launch_enabled", v).apply()
