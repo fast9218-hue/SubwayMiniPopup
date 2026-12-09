@@ -427,6 +427,10 @@ class OverlayController(
         } else if (s.alertLevel == DestinationAlertLevel.AT_TRANSFER && s.fastTransferDoor != null) {
             tvTransfer.visibility = View.VISIBLE
             tvTransfer.text = "🚪 빠른환승 ${s.fastTransferDoor}"
+        } else if (dest != null && !s.isPreviewMode && s.quickExit != null) {
+            // 목적지가 가까우면 빠른 하차 문
+            tvTransfer.visibility = View.VISIBLE
+            tvTransfer.text = "🚪 빠른 하차  " + s.quickExit.replace("\n", "  ")
         } else {
             tvTransfer.visibility = View.GONE
         }
@@ -436,12 +440,21 @@ class OverlayController(
             s.isPreviewMode -> s.statusMessage
             s.isOutOfRange -> s.statusMessage
             dest == null -> s.statusMessage
+            s.lastTrainNote != null -> s.lastTrainNote
+            s.isMotionCounted -> "🧭 지하 구간 · 정차 횟수로 위치를 세는 중"
             s.isSignalWeak && !s.isEstimated -> "📡 지하 구간 · 신호 약함"
             s.isEstimated -> "📡 신호 끊김 · 시간 기준 추정 위치"
             else -> ""
         }
         tvStatus.text = statusText
-        tvStatus.setTextColor(if (s.isPreviewMode) Color.parseColor("#93C5FD") else Color.parseColor("#94A3B8"))
+        tvStatus.setTextColor(
+            when {
+                s.isPreviewMode -> Color.parseColor("#93C5FD")
+                s.lastTrainNote != null && s.lastTrainUrgent -> Color.parseColor("#FCA5A5")
+                s.lastTrainNote != null -> Color.parseColor("#FCD34D")
+                else -> Color.parseColor("#94A3B8")
+            }
+        )
         tvStatus.visibility = if (statusText.isEmpty()) View.GONE else View.VISIBLE
 
         applyCollapsedVisibility()

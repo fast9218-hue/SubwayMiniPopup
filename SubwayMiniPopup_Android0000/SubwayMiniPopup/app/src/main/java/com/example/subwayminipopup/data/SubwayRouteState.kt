@@ -109,5 +109,17 @@ data class SubwayRouteState(
     val isPreviewMode: Boolean = false,
     val isLocked: Boolean = false,
     val isOutOfRange: Boolean = false,
+    /** GPS 없이 휴대폰 움직임(정차 횟수)으로 센 위치 */
+    val isMotionCounted: Boolean = false,
+    /** 지하에서 센 위치로 목적지 역에 선 것 같음 (역 이름 확인 필요) */
+    val likelyAtDestination: Boolean = false,
+    /** 목적지 빠른 하차 문 안내 "계단 2-3 · 4-2   엘리베이터 3-4" */
+    val quickExit: String? = null,
+    val quickExitShort: String? = null,
+    val quickExitSpoken: String? = null,
+    /** 막차 안내 한 줄 (가까울 때만) */
+    val lastTrainNote: String? = null,
+    /** 막차를 놓칠 수 있음 / 15분 안 */
+    val lastTrainUrgent: Boolean = false,
     val statusMessage: String = "",
 )

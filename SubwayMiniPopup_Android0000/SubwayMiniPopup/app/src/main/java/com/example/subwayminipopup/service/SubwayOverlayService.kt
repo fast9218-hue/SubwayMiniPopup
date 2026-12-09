@@ -11,6 +11,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -21,6 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -32,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.subwayminipopup.data.AppPrefs
+import com.example.subwayminipopup.data.Commute
+import com.example.subwayminipopup.data.TripExtras
 import com.example.subwayminipopup.data.DestinationAlertLevel
 import com.example.subwayminipopup.data.Fix
 import com.example.subwayminipopup.data.Station
@@ -40,6 +47,8 @@ import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
 import com.example.subwayminipopup.location.SubwayPathFinder
 import com.example.subwayminipopup.location.SubwayRouteEngine
+import com.example.subwayminipopup.location.TrainMotionDetector
+import com.example.subwayminipopup.widget.CommuteWidget
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -63,6 +72,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         const val ACTION_START = "com.example.subwayminipopup.START"
         const val ACTION_START_AUTO = "com.example.subwayminipopup.START_AUTO"
         const val ACTION_START_SIMULATION = "com.example.subwayminipopup.START_SIMULATION"
+        /** 출퇴근 자동: 켜고 첫 위치로 집/회사 중 목적지 다시 고름 */
+        const val ACTION_START_COMMUTE = "com.example.subwayminipopup.START_COMMUTE"
         const val ACTION_STOP = "com.example.subwayminipopup.STOP"
         const val ACTION_SET_LINE = "com.example.subwayminipopup.SET_LINE"
         const val ACTION_SET_DESTINATION = "com.example.subwayminipopup.SET_DESTINATION"
@@ -79,6 +90,16 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         const val EXTRA_DESTINATION = "extra_destination"
 
         private const val TICK_MS = 5_000L
+        /** 위치 확인 간격 (배터리 아끼기) */
+        private const val INTERVAL_NEAR_MS = 2_000L
+        private const val INTERVAL_SEARCH_MS = 3_000L
+        private const val INTERVAL_FREE_MS = 4_000L
+        private const val INTERVAL_FAR_MS = 6_000L
+        private const val INTERVAL_IDLE_MS = 10_000L
+        /** 덜 자주로 바꾸는 건 이 시간이 지나야 (자주 바뀌지 않게) */
+        private const val INTERVAL_RELAX_MS = 20_000L
+        /** 오래 가만히 있음 → 더 드물게 */
+        private const val STILL_IDLE_MS = 3 * 60_000L
         private const val PREVIEW_RESET_MS = 10_000L
         private const val ALERT_REPEAT_MS = 30 * 60_000L
 
@@ -93,7 +114,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 ACTION_SET_LINE -> i.putExtra(EXTRA_LINE, extra)
                 ACTION_SET_DESTINATION -> i.putExtra(EXTRA_DESTINATION, extra)
             }
-            if (action == ACTION_START || action == ACTION_START_SIMULATION || action == ACTION_START_AUTO) {
+            if (action == ACTION_START || action == ACTION_START_SIMULATION || action == ACTION_START_AUTO || action == ACTION_START_COMMUTE) {
                 ContextCompat.startForegroundService(context, i)
             } else if (isRunning) {
                 context.startService(i)
@@ -127,6 +148,20 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private var lastAnnouncedStationId: String? = null
     private var lastNotifiedKey = ""
 
+    // 지하 정거장 세기 (움직임 감지)
+    private var sensorManager: SensorManager? = null
+    private var motionSensor: Sensor? = null
+    private val gravity = FloatArray(3)
+    private var gravityReady = false
+    private val detector = TrainMotionDetector { e -> engine.onMotionEvent(e) }
+
+    // 배터리 아끼기
+    private var intervalMs = INTERVAL_NEAR_MS
+    private var intervalChangedAt = 0L
+
+    /** 출퇴근 자동: 첫 위치를 받으면 집/회사 중 목적지 다시 고르기 */
+    private var pendingCommuteCheck = false
+
     private fun now() = System.currentTimeMillis()
 
     // ───────────────────────── 생명주기 ─────────────────────────
@@ -135,6 +170,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         super.onCreate()
         prefs = AppPrefs(this)
         repo = StationLoader.get(this)
+        TripExtras.init(this)
         engine = SubwayRouteEngine(repo).apply {
             alertStopsBefore = prefs.alertStopsBefore
             onLockChanged = { key ->
@@ -156,7 +192,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         tts = TextToSpeech(this, this)
         ensureOverlay()
         registerScreenReceiver()
+        engine.motionCounting = prefs.motionCounting
+        if (prefs.motionCounting) startMotion()
         handler.postDelayed(tickRunnable, TICK_MS)
+        CommuteWidget.pushState(this, null, running = true)
     }
 
     private fun startForegroundSafely(): Boolean = try {
@@ -187,7 +226,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             }
             ACTION_SET_ALERTS -> {
                 engine.alertStopsBefore = prefs.alertStopsBefore
+                engine.motionCounting = prefs.motionCounting
+                if (prefs.motionCounting) startMotion() else stopMotion()
                 engine.recompute(now())?.let { publish(it) }
+                state?.let { adjustInterval(it, force = true) }
             }
             ACTION_SET_ROUTE_MODE -> {
                 firedAlertKeys.clear()
@@ -208,7 +250,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 ensureOverlay()
                 startSimulation()
             }
-            else -> { // START, START_AUTO, 시스템 재시작(null)
+            else -> { // START, START_AUTO, START_COMMUTE, 시스템 재시작(null)
+                if (intent?.action == ACTION_START_COMMUTE) pendingCommuteCheck = true
                 ensureOverlay()
                 if (simulating) stopSimulation()
                 startLocationUpdates()
@@ -227,6 +270,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         simulating = false
         handler.removeCallbacksAndMessages(null)
         stopLocationUpdates()
+        stopMotion()
+        CommuteWidget.pushState(this, null, running = false)
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
             receiverRegistered = false
@@ -282,8 +327,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         try {
             val client = LocationServices.getFusedLocationProviderClient(this)
             fused = client
-            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2_000L)
-                .setMinUpdateIntervalMillis(1_000L)
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis((intervalMs / 2).coerceAtLeast(1_000L))
                 .setWaitForAccurateLocation(false)
                 .build()
             client.requestLocationUpdates(req, fusedCallback, Looper.getMainLooper())
@@ -303,7 +348,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         locationManager = lm
         for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
             try {
-                if (lm.isProviderEnabled(p)) lm.requestLocationUpdates(p, 2_000L, 0f, frameworkListener, Looper.getMainLooper())
+                if (lm.isProviderEnabled(p)) lm.requestLocationUpdates(p, intervalMs, 0f, frameworkListener, Looper.getMainLooper())
             } catch (_: Exception) {
             }
         }
@@ -327,13 +372,30 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             bearingDeg = if (loc.hasBearing()) loc.bearing else null,
             accuracyM = if (loc.hasAccuracy()) loc.accuracy else null,
         )
+        if (pendingCommuteCheck) {
+            pendingCommuteCheck = false
+            val home = prefs.homeStation
+            val work = prefs.workStation
+            Commute.byLocation(repo, home, work, fix.lat, fix.lng)?.let { target ->
+                val dest = Commute.destinationFor(target, home, work)
+                if (dest != null && dest != prefs.destination) {
+                    prefs.destination = dest
+                    prefs.pushRecent(dest)
+                    engine.setDestination(dest, fix.timeMs)
+                    firedAlertKeys.clear()
+                }
+            }
+        }
         publish(engine.onFix(fix, fix.timeMs))
     }
 
     private val tickRunnable = object : Runnable {
         override fun run() {
             restoreOverlayIfNeeded()
-            if (!simulating) engine.tick(now())?.let { publish(it) }
+            if (!simulating) {
+                engine.onMotionStatus(detector.isMoving, detector.lastSampleMs)
+                engine.tick(now())?.let { publish(it) }
+            }
             handler.postDelayed(this, TICK_MS)
         }
     }
@@ -364,13 +426,16 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         overlay?.render(shown, prefs.alertTts)
         updateNotification(s)
         handleAlert(s)
+        handleLastTrain(s)
         announceStation(s)
+        adjustInterval(s)
+        CommuteWidget.pushState(this, s, running = true)
     }
 
     private fun updateNotification(s: SubwayRouteState?, force: Boolean = false) {
         val key = listOf(
             s?.currentStation?.id, s?.nextStation?.id, s?.progressPercent?.div(5), s?.statusMessage,
-            s?.remainingStops, s?.etaText, s?.directionLabel, screenLocked, simulating,
+            s?.remainingStops, s?.etaText, s?.directionLabel, s?.quickExit, s?.lastTrainNote, screenLocked, simulating,
         ).joinToString("|")
         if (!force && key == lastNotifiedKey) return
         lastNotifiedKey = key
@@ -383,6 +448,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     private fun handleAlert(s: SubwayRouteState) {
         val level = s.alertLevel
+        if (s.likelyAtDestination && !s.isPreviewMode) {
+            handleLikelyArrival(s)
+            return
+        }
         if (level == DestinationAlertLevel.NONE || s.isPreviewMode) return
         val station = s.currentStation?.cleanName ?: return
         val key = "${level}_${station}_${s.destinationName}_${s.nextTransferStation}"
@@ -399,6 +468,113 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         overlay?.flash(level)
     }
 
+    /** 지하에서 정차 횟수로 센 위치가 목적지 → 확신은 못 하니 '역 이름 확인' */
+    private fun handleLikelyArrival(s: SubwayRouteState) {
+        val dest = s.destinationName ?: return
+        val key = "LIKELY_$dest"
+        val firedAt = firedAlertKeys[key]
+        if (firedAt != null && now() - firedAt < ALERT_REPEAT_MS) return
+        firedAlertKeys[key] = now()
+        val title = "🔔 ${dest}역에 선 것 같아요"
+        val body = "지하라서 정차 횟수로 센 위치예요. 역 이름을 확인하고 내리세요." + (s.quickExitShort?.let { " 빠른 하차 $it" } ?: "")
+        if (prefs.alertVibrate) vibrate(DestinationAlertLevel.ARRIVED)
+        val strong = prefs.alertStrong
+        if (prefs.alertHeadsUp || strong) Notifier.postAlert(this, title, body, strong, s.lineColorHex)
+        if (prefs.alertTts) speak("목적지인 ${dest}역에 도착한 것 같습니다. 역 이름을 확인하고 내리세요.", key, flush = true)
+        overlay?.flash(DestinationAlertLevel.ARRIVED)
+    }
+
+    /** 막차가 15분 안이거나 놓칠 것 같으면 한 번 알림 */
+    private fun handleLastTrain(s: SubwayRouteState) {
+        if (!prefs.lastTrainAlert || s.isPreviewMode || !s.lastTrainUrgent) return
+        val note = s.lastTrainNote ?: return
+        val key = "LAST_${s.destinationName}_${note.substringAfter("(").take(24)}_${note.startsWith("⚠️")}"
+        val firedAt = firedAlertKeys[key]
+        if (firedAt != null && now() - firedAt < ALERT_REPEAT_MS) return
+        firedAlertKeys[key] = now()
+        if (prefs.alertVibrate) vibrate(DestinationAlertLevel.APPROACHING_TRANSFER)
+        if (prefs.alertHeadsUp) Notifier.postAlert(this, "🌙 막차 확인", note, false, s.lineColorHex)
+        if (prefs.alertTts) speak(note.replace(Regex("[⚠️🌙·]"), " "), key, flush = false)
+    }
+
+    // ───────────────────────── 움직임 감지 ─────────────────────────
+
+    private val motionListener = object : SensorEventListener {
+        override fun onSensorChanged(ev: SensorEvent) {
+            // 센서 시각(부팅 후 나노초) → 벽시계 밀리초
+            val wall = System.currentTimeMillis() - (SystemClock.elapsedRealtimeNanos() - ev.timestamp) / 1_000_000L
+            val v = ev.values
+            if (ev.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION) {
+                detector.onSample(v[0], v[1], v[2], wall)
+            } else {
+                // 일반 가속도 센서: 느리게 따라가는 값을 중력으로 보고 뺌
+                if (!gravityReady) {
+                    gravity[0] = v[0]; gravity[1] = v[1]; gravity[2] = v[2]
+                    gravityReady = true
+                }
+                for (i in 0..2) gravity[i] = 0.9f * gravity[i] + 0.1f * v[i]
+                detector.onSample(v[0] - gravity[0], v[1] - gravity[1], v[2] - gravity[2], wall)
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private fun startMotion() {
+        if (motionSensor != null) return
+        val sm = getSystemService(SensorManager::class.java) ?: return
+        val sensor = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION, true)
+            ?: sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+            ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            ?: return
+        // 초당 20번, 최대 3초씩 모아서 받기 (화면이 꺼져도 끊기지 않게, 배터리는 아끼게)
+        val ok = runCatching { sm.registerListener(motionListener, sensor, 50_000, 3_000_000, handler) }.getOrDefault(false)
+        if (ok) {
+            sensorManager = sm
+            motionSensor = sensor
+            detector.reset()
+            gravityReady = false
+        }
+    }
+
+    private fun stopMotion() {
+        sensorManager?.let { sm -> runCatching { sm.unregisterListener(motionListener) } }
+        sensorManager = null
+        motionSensor = null
+        engine.onMotionStatus(false, 0L)
+    }
+
+    // ───────────────────────── 배터리 아끼기 ─────────────────────────
+
+    private fun desiredInterval(s: SubwayRouteState): Long {
+        if (!prefs.batterySaver || simulating) return INTERVAL_NEAR_MS
+        val near = s.alertLevel != DestinationAlertLevel.NONE || s.likelyAtDestination ||
+            (s.remainingStops ?: Int.MAX_VALUE) <= 3 || (s.stopsToTransfer ?: Int.MAX_VALUE) <= 2
+        val longStill = motionSensor != null && !detector.isMoving && detector.stateSinceMs > 0 &&
+            now() - detector.stateSinceMs > STILL_IDLE_MS
+        return when {
+            near -> INTERVAL_NEAR_MS
+            s.currentStation == null -> INTERVAL_SEARCH_MS
+            s.isOutOfRange -> INTERVAL_IDLE_MS
+            longStill -> INTERVAL_IDLE_MS
+            s.destinationName == null -> INTERVAL_FREE_MS
+            else -> INTERVAL_FAR_MS
+        }
+    }
+
+    /** 위치 확인 간격 조절: 급할 땐 바로 자주, 느슨하게는 천천히 */
+    private fun adjustInterval(s: SubwayRouteState, force: Boolean = false) {
+        if (!updatesActive || s.isPreviewMode) return
+        val want = desiredInterval(s)
+        if (want == intervalMs) return
+        val t = now()
+        if (!force && want > intervalMs && t - intervalChangedAt < INTERVAL_RELAX_MS) return
+        intervalMs = want
+        intervalChangedAt = t
+        stopLocationUpdates()
+        startLocationUpdates()
+    }
+
     private fun alertTexts(s: SubwayRouteState): Pair<String, String> {
         val dest = s.destinationName ?: ""
         val est = if (s.isEstimated) " (신호가 끊겨 시간으로 추정한 위치예요)" else ""
@@ -407,10 +583,11 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         return when (s.alertLevel) {
             DestinationAlertLevel.APPROACHING -> {
                 val n = s.remainingStops ?: 0
+                val qe = s.quickExitShort?.let { " 빠른 하차 $it" } ?: ""
                 (if (n <= 0) "🔔 곧 ${dest}역 도착" else "🔔 ${n}정거장 후 ${dest}역") to
-                    "내릴 준비를 하세요.$est"
+                    "내릴 준비를 하세요.$qe$est"
             }
-            DestinationAlertLevel.ARRIVED -> "🎯 ${dest}역 도착!" to "지금 내리세요."
+            DestinationAlertLevel.ARRIVED -> "🎯 ${dest}역 도착!" to ("지금 내리세요." + (s.quickExitShort?.let { " 빠른 하차 $it" } ?: ""))
             DestinationAlertLevel.APPROACHING_TRANSFER -> {
                 val n = s.stopsToTransfer ?: 0
                 (if (n > 0) "🔁 ${n}정거장 후 환승" else "🔁 곧 환승") to
@@ -433,8 +610,9 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         return when (s.alertLevel) {
             DestinationAlertLevel.APPROACHING -> {
                 val n = s.remainingStops ?: 0
-                if (n <= 1) "다음 역은 목적지인 ${dest}역입니다. 내리실 준비를 하세요."
-                else "${n}정거장 후 목적지인 ${dest}역입니다. 내리실 준비를 하세요."
+                val qe = s.quickExitSpoken?.takeIf { it.isNotEmpty() }?.let { " 빠른 하차는 $it 입니다." } ?: ""
+                if (n <= 1) "다음 역은 목적지인 ${dest}역입니다. 내리실 준비를 하세요.$qe"
+                else "${n}정거장 후 목적지인 ${dest}역입니다. 내리실 준비를 하세요.$qe"
             }
             DestinationAlertLevel.ARRIVED -> "이번 역은 목적지인 ${dest}역입니다. 지금 내리세요."
             DestinationAlertLevel.APPROACHING_TRANSFER ->

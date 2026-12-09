@@ -161,9 +161,9 @@ fun subwaySwitchColors(): SwitchColors = SwitchDefaults.colors(
     checkedThumbColor = Color.White,
     checkedTrackColor = SubwayPalette.Blue,
     checkedBorderColor = SubwayPalette.Blue,
-    uncheckedThumbColor = Color(0xFF8C97AD),
-    uncheckedTrackColor = Color(0xFF2C3753),
-    uncheckedBorderColor = Color(0xFF2C3753),
+    uncheckedThumbColor = SubwayPalette.SwitchOffThumb,
+    uncheckedTrackColor = SubwayPalette.SwitchOff,
+    uncheckedBorderColor = SubwayPalette.SwitchOff,
 )
 
 @Composable
@@ -306,6 +306,7 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
                 modifier = Modifier.weight(1f),
             )
             val (dot, label) = when {
+                s.isMotionCounted -> SubwayPalette.Purple to "정차 셈"
                 s.isEstimated -> SubwayPalette.Purple to "추정"
                 s.isSignalWeak -> SubwayPalette.Amber to "신호 약함"
                 s.isOutOfRange -> SubwayPalette.Amber to "역 밖"
@@ -348,6 +349,36 @@ fun LiveBoard(s: SubwayRouteState, repo: StationRepository) {
                 sub = listOfNotNull(s.nextTransferBound, s.fastTransferDoor?.let { "빠른환승 $it" }).joinToString(" · "),
             )
         }
+        s.quickExit?.let { InfoLine("🚪", "빠른 하차", it, SubwayPalette.Sky) }
+        s.lastTrainNote?.let { InfoLine("🌙", "막차", it.removePrefix("🌙 ").removePrefix("⚠️ "), if (s.lastTrainUrgent) SubwayPalette.Red else SubwayPalette.Amber) }
+        if (s.isMotionCounted) {
+            Text(
+                "🧭 지하라 GPS가 안 잡혀서, 열차가 선 횟수로 역을 세고 있어요. 내리기 전에 역 이름을 꼭 확인하세요.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = SubwayPalette.SubText,
+            )
+        }
+    }
+}
+
+/** 아이콘 + 작은 제목 + 큰 내용 한 줄 (빠른 하차, 막차 등) */
+@Composable
+fun InfoLine(icon: String, title: String, text: String, accent: Color) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(accent.copy(alpha = 0.12f))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(icon, fontSize = 24.sp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelLarge, color = accent)
+            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = SubwayPalette.Text)
+        }
     }
 }
 
@@ -359,7 +390,7 @@ private fun StationSign(s: SubwayRouteState, lineColor: Color) {
     val hasNext = s.nextStation != null
     val track = SubwayPalette.Line
     val card = SubwayPalette.Card
-    val prevRing = Color(0xFF4A5568)
+    val prevRing = SubwayPalette.Muted
     val nextRing = SubwayPalette.SkyText
     val curName = s.currentStation?.name ?: if (s.isOutOfRange) "역 밖" else "탐색 중"
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {

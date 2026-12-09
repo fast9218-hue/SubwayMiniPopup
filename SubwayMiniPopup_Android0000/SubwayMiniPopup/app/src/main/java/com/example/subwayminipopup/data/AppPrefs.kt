@@ -43,6 +43,11 @@ class AppPrefs(context: Context) {
         get() = RouteMode.from(sp.getString("route_mode", null))
         set(v) = sp.edit().putString("route_mode", v.name).apply()
 
+    /** 서울 열린데이터광장 '실시간 지하철' 인증키 (실시간 도착 정보용) */
+    var arrivalApiKey: String
+        get() = sp.getString("arrival_api_key", "")?.trim().orEmpty()
+        set(v) = sp.edit().putString("arrival_api_key", v.trim()).apply()
+
     var alertVibrate: Boolean
         get() = sp.getBoolean("alert_vibrate", true)
         set(v) = sp.edit().putBoolean("alert_vibrate", v).apply()
@@ -95,6 +100,35 @@ class AppPrefs(context: Context) {
         get() = sp.getFloat("app_font_scale", 1.1f).coerceIn(1.0f, 1.6f)
         set(v) = sp.edit().putFloat("app_font_scale", v).apply()
 
+    /** 출퇴근: 집·회사 역 이름 */
+    var homeStation: String?
+        get() = sp.getString("home_station", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("home_station", v).apply()
+
+    var workStation: String?
+        get() = sp.getString("work_station", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("work_station", v).apply()
+
+    /** 지하에서 휴대폰 움직임으로 정거장 세기 */
+    var motionCounting: Boolean
+        get() = sp.getBoolean("motion_counting", true)
+        set(v) = sp.edit().putBoolean("motion_counting", v).apply()
+
+    /** 배터리 아끼기: 목적지가 멀면 위치를 덜 자주 확인 */
+    var batterySaver: Boolean
+        get() = sp.getBoolean("battery_saver", true)
+        set(v) = sp.edit().putBoolean("battery_saver", v).apply()
+
+    /** 막차가 가까우면 알림 */
+    var lastTrainAlert: Boolean
+        get() = sp.getBoolean("last_train_alert", true)
+        set(v) = sp.edit().putBoolean("last_train_alert", v).apply()
+
+    /** 화면: 0 어둡게, 1 밝게, 2 휴대폰 설정 따라 */
+    var themeMode: Int
+        get() = sp.getInt("theme_mode", THEME_DARK).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("theme_mode", v.coerceIn(0, 2)).apply()
+
     var autoLaunch: Boolean
         get() = sp.getBoolean("auto_launch_enabled", true)
         set(v) = sp.edit().putBoolean("auto_launch_enabled", v).apply()
@@ -114,6 +148,9 @@ class AppPrefs(context: Context) {
         const val FILE = "subway_prefs"
         const val AUTO = "AUTO"
         const val MAX_RECENTS = 6
+        const val THEME_DARK = 0
+        const val THEME_LIGHT = 1
+        const val THEME_SYSTEM = 2
         const val MIN_POPUP_SCALE = 0.8f
         const val MAX_POPUP_SCALE = 2.0f
         private const val DEFAULT_FAVORITES = "선유도,안양,강남,여의도"

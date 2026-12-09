@@ -83,7 +83,7 @@ object Notifier {
             s == null -> "지하철 위치 추적 준비 중…"
             cur != null && next != null -> "$tag${cur.name} ▸ ${next.name}"
             cur != null -> "$tag${cur.name}역"
-            else -> "지하철 미니 전광판"
+            else -> "지하철 다음역"
         }
         val lines = ArrayList<String>()
         if (s != null) {
@@ -104,6 +104,8 @@ object Notifier {
                         (s.fastTransferDoor?.let { " · 빠른환승 $it" } ?: "")
                 )
             }
+            s.quickExit?.let { lines.add("🚪 빠른 하차 " + it.replace("\n", " · ")) }
+            s.lastTrainNote?.let { lines.add(it) }
             if (s.directionLabel.isNotEmpty()) lines.add(s.directionLabel + if (s.directionGuessed) " (추정)" else "")
         }
         val text = lines.firstOrNull() ?: "역 근처에서 자동으로 추적을 시작합니다."
@@ -167,7 +169,7 @@ object Notifier {
         val n = NotificationCompat.Builder(ctx, CH_BOARDING)
             .setSmallIcon(R.drawable.ic_stat_subway)
             .setContentTitle("🚇 대중교통 탑승이 감지됐어요")
-            .setContentText("탭하면 지하철 미니 전광판을 켭니다")
+            .setContentText("탭하면 지하철 다음역 전광판을 켭니다")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
             .setAutoCancel(true)

@@ -6,6 +6,8 @@ import com.example.subwayminipopup.data.RouteMode
 import com.example.subwayminipopup.data.RoutePlan
 import com.example.subwayminipopup.data.RouteSegment
 import com.example.subwayminipopup.data.Station
+import com.example.subwayminipopup.data.QuickExit
+import com.example.subwayminipopup.data.TripExtras
 import com.example.subwayminipopup.data.StationRepository
 import com.example.subwayminipopup.data.SubwayRouteState
 import java.text.SimpleDateFormat
@@ -135,6 +137,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         if (isNewFix) {
             lastFix = fix
             lastFixWallMs = nowMs
+            motionEvents.removeAll { it.atMs < nowMs - 60_000L }
         }
         val all = repo.nearest(fix.lat, fix.lng, null, 12)
         if (all.isEmpty()) return SubwayRouteState(statusMessage = "역 데이터를 불러오지 못했습니다.")
@@ -219,8 +222,12 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             ?: if (direction != 0) repo.neighbor(current, -direction) else null
 
         val distToCurrent = StationRepository.haversineMeters(fix.lat, fix.lng, current.lat, current.lng)
-        val frac = if (next != null && distToCurrent > AT_STATION_M) projectFraction(fix, current, next) else 0.0
-        if (isNewFix) lastProgressFrac = frac
+        val raw = if (next != null && distToCurrent > AT_STATION_M) projectRaw(fix, current, next) else 0.0
+        val frac = raw.coerceIn(0.0, 1.0)
+        if (isNewFix) {
+            lastProgressFrac = frac
+            lastFixApproaching = raw < -0.05
+        }
 
         // '이 역에 있다'는 확실할 때만 (역 사이 애매한 위치·부정확한 위치로 도착/환승 판정 안 함)
         val atStation = current.id == confirmed?.id && canConfirm(fix, current, distToCurrent)
@@ -245,24 +252,60 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         if (ageMs < STALE_MS) return null
         val base = lastRealState
         val cur = confirmed
-        if (cur == null || direction == 0 || base.isOutOfRange || ageMs > MAX_ESTIMATE_MS) {
+        val sensor = motionAlive(nowMs)
+        val maxAge = if (sensor) MAX_MOTION_ESTIMATE_MS else MAX_ESTIMATE_MS
+        if (cur == null || direction == 0 || base.isOutOfRange || ageMs > maxAge) {
             val where = base.currentStation?.let { s ->
                 base.nextStation?.let { "${s.name} → ${it.name}" } ?: "${s.name}역 기준"
             } ?: "위치"
             return base.copy(isSignalWeak = true, statusMessage = "📡 지하 구간(신호 약함) · $where 유지 중")
         }
-        // 마지막 실제 위치에서 경과 시간만큼 열차가 진행했다고 가정
-        var secs = ageMs / 1000.0
+        val secs = ageMs / 1000.0
+        val pos = if (sensor) motionPosition(cur, direction, secs, nowMs)
+        else walkByTime(cur, direction, lastProgressFrac, secs, 1.0, MAX_ESTIMATE_STATIONS)
+        val c = pos.station
+        val d = pos.dir
+        val t = pos.frac
+        val n = pos.next?.first
+        val prev = repo.neighbor(c, -d)
+        val st = buildState(
+            current = c, prev = prev, next = n, progressFrac = t,
+            distToCurrent = if (t <= 0.0) 0.0 else Double.MAX_VALUE,
+            nowMs = nowMs, isNewFix = false, estimated = pos.passed > 0, dir = d,
+            atStation = t <= 0.0, canArrive = t <= 0.0,
+        )
+        // 움직임으로 센 위치가 목적지이고 열차가 섰음 → 확신은 못 하니 '역 이름 확인' 안내
+        val likely = sensor && pos.passed > 0 && t <= 0.0 && st.route?.isArrived == true
+        val msg = when {
+            likely -> "🔔 목적지 ${destinationName}역에 선 것 같아요 · 역 이름 확인하고 내리세요"
+            sensor && pos.passed > 0 && st.alertLevel == DestinationAlertLevel.NONE ->
+                "🧭 지하 구간 · 정차 횟수로 위치를 세는 중 · ${st.statusMessage}"
+            st.alertLevel == DestinationAlertLevel.NONE && pos.passed == 0 -> "📡 신호 약함 · ${st.statusMessage}"
+            else -> st.statusMessage
+        }
+        return st.copy(
+            isSignalWeak = true,
+            isMotionCounted = sensor && pos.passed > 0,
+            likelyAtDestination = likely,
+            statusMessage = msg,
+        )
+    }
+
+    private class Pos(val station: Station, val dir: Int, val next: Pair<Station, Int>?, val frac: Double, val passed: Int)
+
+    /** 마지막 실제 위치에서 [secs]초 동안, 역간 시간 × [factor] 속도로 갔다고 가정한 위치 */
+    private fun walkByTime(cur: Station, dir: Int, t0: Double, secs0: Double, factor: Double, cap: Int): Pos {
+        var secs = secs0
         var c: Station = cur
-        var d = direction
+        var d = dir
         var nx: Pair<Station, Int>? = repo.step(c, d)
-        var t = lastProgressFrac
+        var t = t0
         var passed = 0
         while (nx != null) {
             val n = nx.first
-            val edge = SubwayPathFinder.rideSeconds(c, n).toDouble()
+            val edge = SubwayPathFinder.rideSeconds(c, n) * factor
             val left = (1.0 - t) * edge
-            if (secs < left || passed >= MAX_ESTIMATE_STATIONS) {
+            if (secs < left || passed >= cap) {
                 t = (t + secs / edge).coerceAtMost(0.95)
                 break
             }
@@ -273,17 +316,113 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             t = 0.0
             passed++
         }
-        val n = nx?.first
-        val prev = repo.neighbor(c, -d)
-        val st = buildState(
-            current = c, prev = prev, next = n, progressFrac = t,
-            distToCurrent = if (t <= 0.0) 0.0 else Double.MAX_VALUE,
-            nowMs = nowMs, isNewFix = false, estimated = passed > 0, dir = d,
-            atStation = t <= 0.0, canArrive = t <= 0.0,
-        )
-        val msg = if (st.alertLevel == DestinationAlertLevel.NONE && passed == 0) "📡 신호 약함 · ${st.statusMessage}" else st.statusMessage
-        return st.copy(isSignalWeak = true, statusMessage = msg)
+        return Pos(c, d, nx, t, passed)
     }
+
+    /**
+     * 휴대폰 움직임으로 센 위치: 마지막 실제 위치 뒤로 열차가 선 횟수만큼 역을 지남.
+     * 시간으로 봐서 너무 빠르거나(역간 시간 × 0.6보다 빨리) 너무 느린(× 2.5) 값은 그 범위 안으로 맞춤.
+     */
+    private fun motionPosition(cur: Station, dir: Int, secs: Double, nowMs: Long): Pos {
+        val counted = countStations(cur, dir, nowMs)
+        val maxN = walkByTime(cur, dir, lastProgressFrac, secs, FAST_FACTOR, MAX_MOTION_STATIONS).passed
+        val minN = walkByTime(cur, dir, lastProgressFrac, secs, SLOW_FACTOR, MAX_MOTION_STATIONS).passed
+        val n = counted.stations.coerceIn(minN, maxOf(minN, maxN))
+        var c = cur
+        var d = dir
+        repeat(n) {
+            val (s, nd) = repo.step(c, d) ?: return@repeat
+            c = s
+            d = nd
+        }
+        val nx = repo.step(c, d)
+        val frac = if (!motionMovingNow) {
+            if (n == 0) lastProgressFrac else 0.0
+        } else {
+            val since = (nowMs - (counted.departAt ?: lastFixWallMs)) / 1000.0
+            val edge = nx?.let { SubwayPathFinder.rideSeconds(c, it.first).toDouble() } ?: 120.0
+            val start = if (n == 0 && counted.departAt == null) lastProgressFrac else 0.0
+            (start + since / edge).coerceIn(0.05, 0.9)
+        }
+        return Pos(c, d, nx, frac, n)
+    }
+
+    private class Counted(val stations: Int, val departAt: Long?)
+
+    /**
+     * 마지막 실제 위치 뒤의 '출발/정차'를 차례로 보며 지난 역 수를 셈.
+     * 역을 떠난 뒤 역간 주행 시간의 절반도 안 돼서 선 건 터널 안 신호 대기로 보고 세지 않음.
+     */
+    private fun countStations(cur: Station, dir: Int, nowMs: Long): Counted {
+        val fixAt = lastFixWallMs
+        val events = motionEvents.filter { it.atMs > fixAt - 2_000L && it.atMs <= nowMs }.sortedBy { it.atMs }
+        var c = cur
+        var d = dir
+        var n = 0
+        // 위치를 받을 때 상태: 역에 서 있음 / 역 사이 / 아직 현재역에 들어오는 중
+        val approaching = lastFixApproaching
+        var atStation = !approaching && lastProgressFrac < 0.3
+        var departAt: Long? = null
+        var reachCurrent = approaching
+        if (!atStation && !approaching) {
+            val next = repo.step(c, d)?.first
+            val move = next?.let { (SubwayPathFinder.rideSeconds(c, it) - SubwayPathFinder.DWELL_SEC) * 1000.0 } ?: 0.0
+            departAt = fixAt - (lastProgressFrac * move).toLong()
+        }
+        for (e in events) {
+            when (e.kind) {
+                TrainMotionDetector.Kind.DEPART -> if (atStation) {
+                    departAt = e.atMs
+                    atStation = false
+                }
+                TrainMotionDetector.Kind.STOP -> {
+                    if (atStation) continue
+                    if (reachCurrent) {
+                        // 들어오던 현재역에 선 것
+                        reachCurrent = false
+                        atStation = true
+                        continue
+                    }
+                    val start = departAt ?: continue
+                    val next = repo.step(c, d) ?: continue
+                    val move = (SubwayPathFinder.rideSeconds(c, next.first) - SubwayPathFinder.DWELL_SEC) * 1000.0
+                    if (e.atMs - start >= move * MIN_EDGE_FRACTION) {
+                        c = next.first
+                        d = next.second
+                        n++
+                        atStation = true
+                        departAt = null
+                        if (n >= MAX_MOTION_STATIONS) break
+                    }
+                }
+            }
+        }
+        return Counted(n, departAt)
+    }
+
+    // ───────────────────────── 움직임 (지하 정거장 세기) ─────────────────────────
+
+    /** 움직임으로 정거장 세기 (설정) */
+    var motionCounting: Boolean = true
+
+    private val motionEvents = ArrayList<TrainMotionDetector.Event>()
+    private var motionSampleMs = 0L
+    private var motionMovingNow = false
+    private var lastFixApproaching = false
+
+    fun onMotionEvent(e: TrainMotionDetector.Event) {
+        motionEvents += e
+        while (motionEvents.size > MAX_MOTION_EVENTS) motionEvents.removeAt(0)
+    }
+
+    /** 센서가 살아 있는지 + 지금 달리는 중인지 (주기적으로 알려줌) */
+    fun onMotionStatus(moving: Boolean, lastSampleMs: Long) {
+        motionMovingNow = moving
+        motionSampleMs = lastSampleMs
+    }
+
+    private fun motionAlive(nowMs: Long) =
+        motionCounting && motionSampleMs > 0 && nowMs - motionSampleMs < MOTION_ALIVE_MS
 
     // ───────────────────────── 상태 계산 ─────────────────────────
 
@@ -319,6 +458,9 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         var tBound: String? = null
         var tDoor: String? = null
         var stopsToTransfer: Int? = null
+        var quick: QuickExit? = null
+        var lastNote: String? = null
+        var lastUrgent = false
 
         val dest = destinationName
         if (dest != null) {
@@ -420,6 +562,23 @@ class SubwayRouteEngine(private val repo: StationRepository) {
                 eta = SimpleDateFormat("HH:mm", Locale.KOREA).format(Date(nowMs + sec * 1000L))
             }
 
+            // 빠른 하차 문: 마지막 구간에서 목적지가 가까울 때
+            if (plan.isArrived) {
+                if (dir != 0) quick = TripExtras.quickExit(current.id, dir)
+            } else if (plan.segments.size == 1 && !plan.startsWithTransfer && remaining <= QUICK_EXIT_STOPS) {
+                val st = plan.segments[0].stations
+                if (st.size >= 2) quick = TripExtras.quickExit(st.last().id, repo.travelDirection(st[st.size - 2], st.last(), 1))
+            }
+
+            // 막차: 이미 타고 가는 구간은 빼고, 갈아탈 곳이나 지금 역에서 막차가 가까우면 안내
+            val onBoard = !plan.startsWithTransfer && (estimated || (lastFix?.speedMps ?: 0f) > 2f || prevConfirmed != null)
+            LastTrainPlanner.compute(plan, repo, nowMs, onBoard)?.let { info ->
+                if (info.minutesLeft <= LAST_TRAIN_NOTE_MIN) {
+                    lastNote = info.summary()
+                    lastUrgent = info.minutesLeft <= LAST_TRAIN_URGENT_MIN
+                }
+            }
+
             // 환승역 도착 → 다음 노선으로 자동 전환 (잠금 호선도 함께)
             if (isNewFix && !estimated && alert == DestinationAlertLevel.AT_TRANSFER && plan.startsWithTransfer) {
                 switchLineForTransfer(current, plan)
@@ -457,6 +616,11 @@ class SubwayRouteEngine(private val repo: StationRepository) {
             directionGuessed = guessed,
             isEstimated = estimated,
             isLocked = lockedFamily != null,
+            quickExit = quick?.text(),
+            quickExitShort = quick?.short(),
+            quickExitSpoken = quick?.spoken(),
+            lastTrainNote = lastNote,
+            lastTrainUrgent = lastUrgent,
             statusMessage = status,
         )
     }
@@ -726,8 +890,8 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         }
     }
 
-    /** 현재역→다음역 선분 위로 위치를 투영한 진행률 (0~1) */
-    private fun projectFraction(fix: Fix, a: Station, b: Station): Double {
+    /** 투영 진행률 (자르지 않음: 음수면 아직 현재역 앞) */
+    private fun projectRaw(fix: Fix, a: Station, b: Station): Double {
         val k = cos(Math.toRadians(a.lat))
         val bx = (b.lng - a.lng) * k
         val by = b.lat - a.lat
@@ -735,7 +899,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         val py = fix.lat - a.lat
         val len2 = bx * bx + by * by
         if (len2 <= 0.0) return 0.0
-        return ((px * bx + py * by) / len2).coerceIn(0.0, 1.0)
+        return (px * bx + py * by) / len2
     }
 
     // ───────────────────────── 미리보기 ─────────────────────────
@@ -818,6 +982,20 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         /** 신호 없이 추정하는 최대 시간 / 역 수 */
         const val MAX_ESTIMATE_MS = 12 * 60_000L
         const val MAX_ESTIMATE_STATIONS = 3
+        /** 목적지 몇 정거장 전부터 빠른 하차 문을 보여줄지 */
+        const val QUICK_EXIT_STOPS = 3
+        /** 막차까지 이 분 안이면 안내 / 서두름 */
+        const val LAST_TRAIN_NOTE_MIN = 60
+        const val LAST_TRAIN_URGENT_MIN = 15
+        /** 움직임 센서가 있을 때는 더 오래·멀리 셈 */
+        const val MAX_MOTION_ESTIMATE_MS = 30 * 60_000L
+        const val MAX_MOTION_STATIONS = 15
+        const val MOTION_ALIVE_MS = 15_000L
+        const val FAST_FACTOR = 0.6
+        /** 역을 떠나 역간 주행 시간의 이만큼도 안 돼서 서면 터널 안 정차로 봄 */
+        const val MIN_EDGE_FRACTION = 0.5
+        const val SLOW_FACTOR = 2.5
+        private const val MAX_MOTION_EVENTS = 64
         private const val MAX_SKIP_CHECK = 8
         /** 지금 방향으로 계속 가는 길이 이만큼까지 느려도 그 길로 안내 (10분) */
         const val FOLLOW_TOLERANCE_SEC = 600
