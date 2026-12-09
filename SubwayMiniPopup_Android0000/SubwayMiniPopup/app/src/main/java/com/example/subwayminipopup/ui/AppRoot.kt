@@ -65,6 +65,7 @@ fun AppRoot(
     Box(Modifier.fillMaxSize().background(SubwayPalette.Background)) {
         Scaffold(
             containerColor = Color.Transparent,
+            contentColor = SubwayPalette.Text,
             bottomBar = {
                 Column {
                     Hairline()

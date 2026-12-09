@@ -130,12 +130,34 @@ fun LineMapScreen(
     // 보기: 0 전체 지도, 1 호선별 목록
     var mode by rememberSaveable { mutableIntStateOf(0) }
     val header: @Composable () -> Unit = {
-        ScreenTitle(
-            "노선도",
-            if (mode == 0) "전체 노선을 한눈에 · 흰 동그라미에서 갈아타요" else "호선을 고르고, 역을 누르면 목적지·실시간 도착을 볼 수 있어요",
-        )
-        Spacer(Modifier.height(10.dp))
-        SegmentedControl(listOf("🗺️ 전체 지도", "📋 호선별 목록"), mode) { mode = it }
+        // 제목 옆에 보기 바꾸기 단추 하나 (지도 칸을 넓게)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "노선도",
+                style = MaterialTheme.typography.headlineSmall,
+                color = SubwayPalette.Text,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                if (mode == 0) "📋 호선별 목록" else "🗺️ 전체 지도",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = SubwayPalette.SkyText,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(SubwayPalette.CardHigh)
+                    .clickable { mode = if (mode == 0) 1 else 0 }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+        }
+        if (mode == 1) {
+            Text(
+                "호선을 고르고, 역을 누르면 목적지·실시간 도착을 볼 수 있어요",
+                style = MaterialTheme.typography.bodyMedium,
+                color = SubwayPalette.SubText,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
     }
 
     val listState = rememberLazyListState()

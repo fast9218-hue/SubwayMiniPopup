@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -126,6 +127,10 @@ internal class NetworkModel(repo: StationRepository) {
         stops = st
     }
 
+    /** 한강 가운데 선 (미터 좌표) */
+    val riverXs = FloatArray(HAN_RIVER.size / 2) { wx(HAN_RIVER[it * 2]) }
+    val riverYs = FloatArray(HAN_RIVER.size / 2) { wy(HAN_RIVER[it * 2 + 1]) }
+
     fun stopOf(s: Station): MapStop? = stopById[s.id]
 
     companion object {
@@ -143,7 +148,7 @@ internal class NetworkModel(repo: StationRepository) {
 /**
  * 수도권 전체 노선도 (실제 위치 기준).
  * - 두 손가락으로 확대·이동, 두 번 누르면 확대, 역을 누르면 자세히
- * - 흰 동그라미 = 갈아타는 역
+ * - 흰 동그라미 = 갈아타는 역, 파란 띠 = 한강
  * - 목적지가 있으면 경로를 굵게, 환승역에 '환승' 표시
  * - 위쪽 노선 칩을 누르면 그 노선만 또렷하게 (어디서 갈아타는지 보기 좋게)
  */
@@ -164,12 +169,17 @@ fun NetworkMapView(
     var scale by remember { mutableFloatStateOf(0f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var highlight by rememberSaveable { mutableStateOf<String?>(null) }
+    var showHint by rememberSaveable { mutableStateOf(true) }
     // 위(제목·칩) / 아래(경로 카드)에 가려지는 높이 → 지도 가운데를 그 사이로
     var topH by remember { mutableIntStateOf(0) }
     var botH by remember { mutableIntStateOf(0) }
     val padBottomPx = with(density) { pad.calculateBottomPadding().toPx() + 10.dp.toPx() }
     val sidePx = with(density) { 12.dp.toPx() }
     val buttonsPx = with(density) { 76.dp.toPx() }
+
+    // 화면 크기에 맞춘 확대 한계 (제스처 안에서도 늘 지금 크기로 계산)
+    fun minScale() = if (size.width > 0) size.width / 160_000f else 0.001f
+    fun maxScale() = if (size.width > 0) size.width / 1_200f else 1f
 
     val routeStops: List<Pair<MapStop, Int>> = remember(plan) {
         // (역, 종류) 종류: 0 출발, 1 환승, 2 도착
@@ -181,18 +191,15 @@ fun NetworkMapView(
         }
         out
     }
-    val liveStop = liveStation?.let { model.stopOf(it) }
-    val destStop = destination?.let { d -> model.stops.firstOrNull { it.name == d } }
-
-    // 화면 크기에 맞춘 확대 한계 (제스처 안에서도 늘 지금 크기로 계산)
-    fun minScale() = if (size.width > 0) size.width / 160_000f else 0.001f
-    fun maxScale() = if (size.width > 0) size.width / 1_200f else 1f
     val routeAll: Set<MapStop> = remember(plan) {
         plan?.segments?.flatMap { seg -> seg.stations.mapNotNull { model.stopOf(it) } }?.toHashSet() ?: emptySet()
     }
+    val liveStop = liveStation?.let { model.stopOf(it) }
+    val destStop = destination?.let { d -> model.stops.firstOrNull { it.name == d } }
 
+    val hasBottom = (plan != null && !plan.isArrived && highlight == null) || highlight != null || showHint
     fun viewTop() = topH.toFloat()
-    fun viewBottom() = (size.height - botH - padBottomPx).coerceAtLeast(viewTop() + 100f)
+    fun viewBottom() = (size.height - (if (hasBottom) botH else 0) - padBottomPx).coerceAtLeast(viewTop() + 100f)
     fun viewCenter() = Offset((sidePx + size.width - buttonsPx) / 2f, (viewTop() + viewBottom()) / 2f)
 
     fun centerOn(x: Float, y: Float) {
@@ -225,22 +232,26 @@ fun NetworkMapView(
 
     // 처음 열 때: 경로가 있으면 경로 전체, 아니면 지금 역(또는 목적지, 서울 시내) 근처
     LaunchedEffect(size, plan, topH, botH) {
-        if (size.width == 0 || topH == 0 || botH == 0) return@LaunchedEffect
+        if (size.width == 0 || topH == 0) return@LaunchedEffect
         if (scale == 0f) {
-            scale = size.width / 24_000f
+            scale = size.width / 20_000f
             val focus = liveStop ?: destStop
             if (plan != null && !plan.isArrived) fitRoute() else centerOn(focus?.x ?: 0f, focus?.y ?: 0f)
         }
     }
 
+    val light = SubwayPalette.light
+    val bg = SubwayPalette.Navy
     val textColor = SubwayPalette.Text
-    val cardColor = SubwayPalette.Card
-    val outline = Color(0xFF0B1220)
+    val river = if (light) Color(0xFFCFE4F6) else Color(0xFF12304D)
+    val riverText = if (light) Color(0xFF5B8DB8) else Color(0xFF4C7BA8)
     val green = SubwayPalette.Green
     val amber = SubwayPalette.Amber
-    val transferStyle = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Bold, color = textColor)
-    val stopStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = textColor)
+    val blue = SubwayPalette.Blue
+    val transferStyle = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = textColor)
+    val stopStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = textColor)
     val badgeStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+    val riverStyle = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = riverText, letterSpacing = 6.sp)
 
     Box(Modifier.fillMaxSize()) {
         Canvas(
@@ -280,32 +291,35 @@ fun NetworkMapView(
         ) {
             if (scale <= 0f) return@Canvas
             val kmDp = 1000f * scale / density.density
-            val lineW = (scale * 130f).coerceIn(3.dp.toPx(), 9.dp.toPx())
+            val lineW = (scale * 140f).coerceIn(3.5.dp.toPx(), 9.dp.toPx())
+            val casing = lineW + 3.dp.toPx()
             val routeOn = plan != null && !plan.isArrived && highlight == null
 
             fun sx(x: Float) = x * scale + offset.x
             fun sy(y: Float) = y * scale + offset.y
 
-            // 1) 노선 선
+            // 0) 한강
+            drawSmooth(model.riverXs, model.riverYs, false, ::sx, ::sy, river, max(scale * 950f, 10.dp.toPx()))
+
+            // 1) 노선 선: 바탕색 테두리를 먼저 깔아서 선이 겹치는 곳이 또렷하게
             for (l in model.lines) {
-                val a = when {
-                    highlight != null -> if (l.family == highlight) 1f else 0.14f
-                    routeOn -> 0.28f
-                    else -> 1f
+                val dim = (highlight != null && l.family != highlight) || (highlight == null && routeOn)
+                if (dim) {
+                    drawSmooth(l.xs, l.ys, l.closed, ::sx, ::sy, l.color.copy(alpha = if (highlight != null) 0.16f else 0.3f), lineW * 0.8f)
+                } else {
+                    drawSmooth(l.xs, l.ys, l.closed, ::sx, ::sy, bg, casing)
+                    drawSmooth(l.xs, l.ys, l.closed, ::sx, ::sy, l.color, lineW)
                 }
-                drawPolyline(l.xs, l.ys, l.closed, ::sx, ::sy, l.color.copy(alpha = a), lineW)
             }
             // 2) 경로 (굵게)
             if (routeOn) {
                 for (seg in plan!!.segments) {
                     val pts = seg.stations.mapNotNull { model.stopOf(it) }
                     if (pts.size < 2) continue
-                    val c = parseLineColor(seg.colorHex)
-                    drawPolyline(
-                        FloatArray(pts.size) { pts[it].x }, FloatArray(pts.size) { pts[it].y }, false, ::sx, ::sy,
-                        Color.White.copy(alpha = if (SubwayPalette.light) 0f else 0.9f), lineW * 2.3f,
-                    )
-                    drawPolyline(FloatArray(pts.size) { pts[it].x }, FloatArray(pts.size) { pts[it].y }, false, ::sx, ::sy, c, lineW * 1.7f)
+                    val xs = FloatArray(pts.size) { pts[it].x }
+                    val ys = FloatArray(pts.size) { pts[it].y }
+                    drawSmooth(xs, ys, false, ::sx, ::sy, if (light) Color.White else bg, lineW * 1.8f + 4.dp.toPx())
+                    drawSmooth(xs, ys, false, ::sx, ::sy, parseLineColor(seg.colorHex), lineW * 1.8f)
                 }
             }
 
@@ -324,32 +338,37 @@ fun NetworkMapView(
                     else -> false
                 }
                 if (s.isTransfer) {
-                    val r = lineW * 0.95f + 2.dp.toPx()
-                    drawCircle(Color.White.copy(alpha = if (dim) 0.35f else 1f), r, p)
-                    drawCircle(outline.copy(alpha = if (dim) 0.3f else 0.9f), r, p, style = Stroke(1.8.dp.toPx()))
+                    // 환승역: 흰 동그라미 + 진한 테두리 (지하철 노선도 모양)
+                    val r = lineW * 0.95f + 2.5.dp.toPx()
+                    val a = if (dim) 0.35f else 1f
+                    drawCircle(Color(0xFF111827).copy(alpha = a), r + 2.dp.toPx(), p)
+                    drawCircle(Color.White.copy(alpha = a), r, p)
                 } else if (showDots || (highlight != null && relevant && kmDp >= MID_KM_DP)) {
                     val c = parseLineColor(s.stations.first().colorHex)
-                    drawCircle(cardColor.copy(alpha = if (dim) 0.4f else 1f), lineW * 0.55f + 1.dp.toPx(), p)
-                    drawCircle(c.copy(alpha = if (dim) 0.3f else 1f), lineW * 0.55f + 1.dp.toPx(), p, style = Stroke(2.dp.toPx()))
+                    val r = lineW * 0.5f + 1.dp.toPx()
+                    drawCircle(Color.White.copy(alpha = if (dim) 0.35f else 1f), r, p)
+                    drawCircle(c.copy(alpha = if (dim) 0.3f else 1f), r, p, style = Stroke(1.8.dp.toPx()))
                 }
             }
             // 지금 역 · 목적지 고리
-            liveStop?.let { drawCircle(green, lineW + 6.dp.toPx(), Offset(sx(it.x), sy(it.y)), style = Stroke(3.5.dp.toPx())) }
-            destStop?.let { drawCircle(amber, lineW + 6.dp.toPx(), Offset(sx(it.x), sy(it.y)), style = Stroke(3.5.dp.toPx())) }
+            liveStop?.let { drawCircle(green, lineW + 7.dp.toPx(), Offset(sx(it.x), sy(it.y)), style = Stroke(3.5.dp.toPx())) }
+            destStop?.let { drawCircle(amber, lineW + 7.dp.toPx(), Offset(sx(it.x), sy(it.y)), style = Stroke(3.5.dp.toPx())) }
 
-            // 4) 역 이름 (겹치지 않게, 중요한 것부터)
-            // 위·아래 카드와 오른쪽 단추 밑에는 이름을 두지 않음 (가려져서 안 보이니까)
+            // 4) 이름: 위·아래 카드와 오른쪽 단추 밑에는 두지 않음 (가려져서 안 보이니까)
             val btnH = (52 * 3 + 10 * 2).dp.toPx()
             val placed = arrayListOf(
-                Rect(0f, 0f, size.width.toFloat(), topH * 0.8f),
+                Rect(0f, 0f, size.width.toFloat(), topH.toFloat()),
                 Rect(size.width - buttonsPx + 4.dp.toPx(), size.height / 2f - btnH / 2, size.width.toFloat(), size.height / 2f + btnH / 2),
-                Rect(0f, size.height - botH - padBottomPx, size.width.toFloat(), size.height.toFloat()),
+                Rect(0f, size.height - (if (hasBottom) botH else 0) - padBottomPx, size.width.toFloat(), size.height.toFloat()),
             )
-            val padH = 5.dp.toPx()
-            val padV = 2.dp.toPx()
-            fun tryPlace(stop: MapStop, layout: TextLayoutResult, bg: Color, gap: Float, alpha: Float = 1f): Boolean {
+            val halo = Stroke(4.dp.toPx(), join = StrokeJoin.Round)
+
+            /** 글자 붙이기: 오른쪽 → 왼쪽 → 위 → 아래 중 빈 곳. [pill]이면 색 바탕, 아니면 글자 테두리(바탕색) */
+            fun place(stop: MapStop, layout: TextLayoutResult, gap: Float, pill: Color? = null, alpha: Float = 1f): Boolean {
                 val px = sx(stop.x)
                 val py = sy(stop.y)
+                val padH = if (pill != null) 7.dp.toPx() else 2.dp.toPx()
+                val padV = if (pill != null) 3.dp.toPx() else 0f
                 val w = layout.size.width + padH * 2
                 val h = layout.size.height + padV * 2
                 val cands = listOf(
@@ -358,33 +377,39 @@ fun NetworkMapView(
                 )
                 for (c in cands) {
                     val r = Rect(c, Size(w, h))
-                    if (r.right < 0 || r.left > size.width || r.bottom < 0 || r.top > size.height) continue
+                    // 화면 밖으로 잘리는 자리는 쓰지 않음
+                    if (r.left < 0 || r.right > size.width || r.top < 0 || r.bottom > size.height) continue
                     if (placed.any { it.overlaps(r) }) continue
                     placed += r
-                    drawRoundRect(bg, r.topLeft, r.size, CornerRadius(h / 2, h / 2), alpha = alpha)
-                    drawText(layout, topLeft = Offset(r.left + padH, r.top + padV), alpha = alpha)
+                    val tl = Offset(r.left + padH, r.top + padV)
+                    if (pill != null) {
+                        drawRoundRect(pill, r.topLeft, r.size, CornerRadius(h / 2, h / 2), alpha = alpha)
+                    } else {
+                        drawText(layout, color = bg, topLeft = tl, alpha = alpha, drawStyle = halo)
+                    }
+                    drawText(layout, topLeft = tl, alpha = alpha)
                     return true
                 }
                 return false
             }
-            val gap = lineW + 7.dp.toPx()
+            val gap = lineW + 8.dp.toPx()
+            fun inView(s: MapStop) = vis.contains(Offset(sx(s.x), sy(s.y)))
+
             // 먼저: 지금 역 · 목적지 · 경로의 출발/환승/도착
-            liveStop?.let { s -> if (vis.contains(Offset(sx(s.x), sy(s.y)))) tryPlace(s, measurer.measure("지금 ${s.name}", badgeStyle), green.copy(alpha = 0.95f), gap) }
+            liveStop?.let { s -> if (inView(s)) place(s, measurer.measure("지금 ${s.name}", badgeStyle), gap, green) }
             if (routeOn) {
                 for ((s, kind) in routeStops) {
-                    if (s === liveStop) continue
-                    if (!vis.contains(Offset(sx(s.x), sy(s.y)))) continue
-                    val (label, bg) = when (kind) {
-                        0 -> "출발 ${s.name}" to green.copy(alpha = 0.95f)
-                        1 -> "환승 ${s.name}" to SubwayPalette.Blue.copy(alpha = 0.95f)
-                        else -> "🎯 ${s.name}" to amber.copy(alpha = 0.95f)
+                    if (s === liveStop || !inView(s)) continue
+                    val (label, c) = when (kind) {
+                        0 -> "출발 ${s.name}" to green
+                        1 -> "환승 ${s.name}" to blue
+                        else -> "🎯 ${s.name}" to amber
                     }
-                    tryPlace(s, measurer.measure(label, badgeStyle), bg, gap)
+                    place(s, measurer.measure(label, badgeStyle), gap, c)
                 }
             } else {
-                destStop?.let { s -> if (s !== liveStop && vis.contains(Offset(sx(s.x), sy(s.y)))) tryPlace(s, measurer.measure("🎯 ${s.name}", badgeStyle), amber.copy(alpha = 0.95f), gap) }
+                destStop?.let { s -> if (s !== liveStop && inView(s)) place(s, measurer.measure("🎯 ${s.name}", badgeStyle), gap, amber) }
             }
-            val labelBg = cardColor.copy(alpha = 0.88f)
             // 다음: 갈아타는 역 (노선 많은 역부터)
             if (kmDp >= FAR_KM_DP) {
                 val trans = model.stops.filter { it.isTransfer && it !== liveStop && it !== destStop && it !in routeSet }
@@ -392,48 +417,73 @@ fun NetworkMapView(
                     .filter { kmDp >= MID_KM_DP || it.families.size >= 3 || highlight != null }
                     .sortedByDescending { it.families.size }
                 for (s in trans) {
-                    if (!vis.contains(Offset(sx(s.x), sy(s.y)))) continue
-                    tryPlace(s, measurer.measure(s.name, transferStyle), labelBg, gap, if (routeOn && s !in routeAll) 0.6f else 1f)
+                    if (!inView(s)) continue
+                    place(s, measurer.measure(s.name, transferStyle), gap, alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
                 }
             }
-            // 마지막: 나머지 역 (가까이 확대했을 때, 또는 고른 노선)
+            // 그다음: 나머지 역 (가까이 확대했을 때, 또는 고른 노선)
             if (showDots || (highlight != null && kmDp >= MID_KM_DP)) {
                 for (s in model.stops) {
                     if (s.isTransfer || s === liveStop || s === destStop || s in routeSet) continue
                     if (highlight != null && highlight !in s.families && !showDots) continue
-                    if (!vis.contains(Offset(sx(s.x), sy(s.y)))) continue
-                    tryPlace(s, measurer.measure(s.name, stopStyle), labelBg, lineW * 0.55f + 5.dp.toPx(), if (routeOn && s !in routeAll) 0.6f else 1f)
+                    if (!inView(s)) continue
+                    place(s, measurer.measure(s.name, stopStyle), lineW * 0.5f + 6.dp.toPx(), alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
+                }
+            }
+            // 마지막: '한강' 글자 (빈 곳이 있으면)
+            if (kmDp in 4f..90f) {
+                val n = model.riverXs.size
+                for (frac in listOf(0.42f, 0.72f, 0.18f)) {
+                    val i = (n * frac).toInt().coerceIn(0, n - 1)
+                    val layout = measurer.measure("한강", riverStyle)
+                    val c = Offset(sx(model.riverXs[i]) - layout.size.width / 2f, sy(model.riverYs[i]) - layout.size.height / 2f)
+                    val r = Rect(c, Size(layout.size.width.toFloat(), layout.size.height.toFloat()))
+                    if (r.left < 0 || r.right > size.width || placed.any { it.overlaps(r) }) continue
+                    placed += r
+                    drawText(layout, topLeft = c)
+                    break
                 }
             }
         }
 
-        // ── 위: 제목 · 보기 바꾸기 · 노선 칩
+        // ── 위: 제목 · 노선 칩 (바탕을 채워서 글자가 지도와 섞이지 않게)
         Column(
             Modifier
                 .fillMaxWidth()
-                .onSizeChanged { topH = it.height }
-                .background(Brush.verticalGradient(listOf(SubwayPalette.Navy, SubwayPalette.Navy.copy(alpha = 0.92f), Color.Transparent)))
-                .padding(top = pad.calculateTopPadding() + 8.dp, bottom = 16.dp),
+                .onSizeChanged { topH = it.height },
         ) {
-            Column(Modifier.padding(horizontal = 16.dp)) { header() }
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(SubwayPalette.Navy)
+                    .padding(top = pad.calculateTopPadding() + 8.dp),
             ) {
-                item {
-                    MapChip("전체", null, highlight == null) { highlight = null }
-                }
-                items(repo.families) { f ->
-                    MapChip(f.key, f.colorHex, highlight == f.key) {
-                        highlight = if (highlight == f.key) null else f.key
-                        // 고른 노선 전체가 보이게
-                        if (highlight != null) {
-                            val pts = model.stops.filter { f.key in it.families }
-                            fit(pts.map { it.x }, pts.map { it.y })
+                Column(Modifier.padding(horizontal = 16.dp)) { header() }
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+                ) {
+                    item {
+                        MapChip("전체", null, highlight == null) { highlight = null }
+                    }
+                    items(repo.families) { f ->
+                        MapChip(f.key, f.colorHex, highlight == f.key) {
+                            highlight = if (highlight == f.key) null else f.key
+                            // 고른 노선 전체가 보이게
+                            if (highlight != null) {
+                                val pts = model.stops.filter { f.key in it.families }
+                                fit(pts.map { it.x }, pts.map { it.y })
+                            }
                         }
                     }
                 }
             }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .background(Brush.verticalGradient(listOf(SubwayPalette.Navy, Color.Transparent))),
+            )
         }
 
         // ── 오른쪽: 확대 · 축소 · 내 위치
@@ -451,88 +501,104 @@ fun NetworkMapView(
                     scale = max(scale, size.width / 12_000f).coerceIn(minScale(), maxScale())
                     centerOn(f.x, f.y)
                 } else {
-                    scale = (size.width / 24_000f).coerceIn(minScale(), maxScale())
+                    scale = (size.width / 20_000f).coerceIn(minScale(), maxScale())
                     centerOn(0f, 0f)
                 }
             }
         }
 
-        // ── 아래: 경로 · 환승 요약 (없으면 보는 법)
-        Column(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, bottom = pad.calculateBottomPadding() + 10.dp)
-                .onSizeChanged { botH = it.height }
-                .clip(RoundedCornerShape(22.dp))
-                .background(SubwayPalette.Card.copy(alpha = 0.96f))
-                .border(1.dp, SubwayPalette.Hairline, RoundedCornerShape(22.dp))
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val p = plan
-            if (p != null && !p.isArrived && highlight == null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "🎯 ${p.destination?.cleanName ?: destination}까지 · 약 ${p.totalMinutes}분 · " +
-                            if (p.transfers == 0) "환승 없음" else "환승 ${p.transfers}번",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        "⤢ 경로 전체",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = SubwayPalette.SkyText,
-                        modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { fitRoute() }.padding(horizontal = 8.dp, vertical = 6.dp),
-                    )
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    p.segments.forEachIndexed { i, seg ->
-                        if (i > 0) Text("→", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText, modifier = Modifier.align(Alignment.CenterVertically))
-                        Row(
-                            Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(SubwayPalette.CardHigh)
-                                .clickable {
-                                    model.stopOf(seg.from)?.let { s ->
-                                        scale = max(scale, size.width / 10_000f).coerceIn(minScale(), maxScale())
-                                        centerOn(s.x, s.y)
+        // ── 아래: 경로 · 환승 요약 / 고른 노선 / 보는 법 (닫을 수 있음)
+        if (hasBottom) {
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = pad.calculateBottomPadding() + 10.dp)
+                    .onSizeChanged { botH = it.height }
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(SubwayPalette.Card)
+                    .border(1.dp, SubwayPalette.Hairline, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val p = plan
+                if (p != null && !p.isArrived && highlight == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "🎯 ${p.destination?.cleanName ?: destination}까지 · 약 ${p.totalMinutes}분 · " +
+                                if (p.transfers == 0) "환승 없음" else "환승 ${p.transfers}번",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = SubwayPalette.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "⤢ 경로 전체",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SubwayPalette.SkyText,
+                            modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { fitRoute() }.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        p.segments.forEachIndexed { i, seg ->
+                            if (i > 0) Text("→", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText, modifier = Modifier.align(Alignment.CenterVertically))
+                            Row(
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(SubwayPalette.CardHigh)
+                                    .clickable {
+                                        model.stopOf(seg.from)?.let { s ->
+                                            scale = max(scale, size.width / 10_000f).coerceIn(minScale(), maxScale())
+                                            centerOn(s.x, s.y)
+                                        }
                                     }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineBadge(seg.shortLine, seg.colorHex, 24.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                (if (i == 0 && !p.startsWithTransfer) "" else "환승 ") + "${seg.from.cleanName}→${seg.to.cleanName}",
-                                style = MaterialTheme.typography.titleSmall,
-                            )
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LineBadge(seg.shortLine, seg.colorHex, 24.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    (if (i == 0 && !p.startsWithTransfer) "" else "환승 ") + "${seg.from.cleanName}→${seg.to.cleanName}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = SubwayPalette.Text,
+                                )
+                            }
                         }
                     }
+                } else if (highlight != null) {
+                    val f = highlight!!
+                    val transfers = model.stops.filter { it.isTransfer && f in it.families }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LineBadge(f, repo.familyColor(f), 26.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${StationRepository.familyLabel(f)} · 갈아타는 역 ${transfers.size}곳",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = SubwayPalette.Text,
+                        )
+                    }
+                    Text(
+                        "흰 동그라미에서 갈아타요. 역을 누르면 어떤 노선으로 갈아탈 수 있는지 나와요.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SubwayPalette.SubText,
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "⚪ 흰 동그라미 = 갈아타는 역",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SubwayPalette.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "✕",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SubwayPalette.SubText,
+                            modifier = Modifier.clip(CircleShape).clickable { showHint = false }.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
-            } else if (highlight != null) {
-                val f = highlight!!
-                val transfers = model.stops.filter { it.isTransfer && f in it.families }
-                Text(
-                    "${StationRepository.familyLabel(f)} · 갈아타는 역 ${transfers.size}곳",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    "흰 동그라미가 갈아타는 역이에요. 역을 누르면 갈아탈 노선을 볼 수 있어요.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SubwayPalette.SubText,
-                )
-            } else {
-                Text("⚪ 흰 동그라미 = 갈아타는 역", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(
-                    if (destination == null) "두 손가락으로 벌리면 커져요. 목적지를 정하면 경로와 환승역을 지도에 보여드려요."
-                    else "두 손가락으로 벌리면 커져요. 역을 누르면 목적지·도착 정보를 볼 수 있어요.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SubwayPalette.SubText,
-                )
             }
         }
     }
@@ -543,17 +609,44 @@ private const val FAR_KM_DP = 6f
 private const val MID_KM_DP = 22f
 private const val DETAIL_KM_DP = 60f
 
-private fun DrawScope.drawPolyline(
+/**
+ * 역을 지나는 부드러운 선 (캣멀-롬 곡선). 꺾이는 곳이 둥글어져 노선도처럼 보이고, 역 점은 선 위에 그대로 있음.
+ * 역 사이가 들쭉날쭉한 곳에서 선이 튀지 않게 굽는 정도를 구간 길이에 맞춰 줄임.
+ */
+private fun DrawScope.drawSmooth(
     xs: FloatArray, ys: FloatArray, closed: Boolean,
     sx: (Float) -> Float, sy: (Float) -> Float, color: Color, width: Float,
 ) {
-    if (color.alpha <= 0f || xs.size < 2) return
+    val n = xs.size
+    if (color.alpha <= 0f || n < 2) return
+    val px = FloatArray(n) { sx(xs[it]) }
+    val py = FloatArray(n) { sy(ys[it]) }
     val path = Path()
-    path.moveTo(sx(xs[0]), sy(ys[0]))
-    for (i in 1 until xs.size) path.lineTo(sx(xs[i]), sy(ys[i]))
+    path.moveTo(px[0], py[0])
+    val segs = if (closed) n else n - 1
+    for (i in 0 until segs) {
+        val i0 = if (i == 0) (if (closed) n - 1 else 0) else i - 1
+        val i1 = i
+        val i2 = (i + 1) % n
+        val i3 = if (i + 2 < n) i + 2 else if (closed) (i + 2) % n else n - 1
+        val segLen = hypot(px[i2] - px[i1], py[i2] - py[i1])
+        if (segLen < 0.5f) continue
+        var t1x = (px[i2] - px[i0]) * TENSION
+        var t1y = (py[i2] - py[i0]) * TENSION
+        var t2x = (px[i3] - px[i1]) * TENSION
+        var t2y = (py[i3] - py[i1]) * TENSION
+        val l1 = hypot(t1x, t1y)
+        val l2 = hypot(t2x, t2y)
+        val cap = segLen * 0.4f
+        if (l1 > cap) { t1x *= cap / l1; t1y *= cap / l1 }
+        if (l2 > cap) { t2x *= cap / l2; t2y *= cap / l2 }
+        path.cubicTo(px[i1] + t1x, py[i1] + t1y, px[i2] - t2x, py[i2] - t2y, px[i2], py[i2])
+    }
     if (closed) path.close()
     drawPath(path, color, style = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
+
+private const val TENSION = 1f / 6f
 
 @Composable
 private fun MapChip(label: String, colorHex: String?, on: Boolean, onClick: () -> Unit) {
@@ -561,8 +654,8 @@ private fun MapChip(label: String, colorHex: String?, on: Boolean, onClick: () -
     Row(
         Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (on) c.copy(alpha = 0.28f) else SubwayPalette.Card.copy(alpha = 0.95f))
-            .border(1.5.dp, if (on) c else SubwayPalette.Hairline, RoundedCornerShape(50))
+            .background(if (on) c.copy(alpha = 0.28f) else SubwayPalette.CardHigh)
+            .border(1.5.dp, if (on) c else Color.Transparent, RoundedCornerShape(50))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -570,9 +663,19 @@ private fun MapChip(label: String, colorHex: String?, on: Boolean, onClick: () -
         if (colorHex != null) {
             LineBadge(label, colorHex, 24.dp)
             Spacer(Modifier.width(6.dp))
-            Text(StationRepository.familyLabel(label), style = MaterialTheme.typography.titleMedium, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+            Text(
+                StationRepository.familyLabel(label),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                color = SubwayPalette.Text,
+            )
         } else {
-            Text("🗺️ $label", style = MaterialTheme.typography.titleMedium, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+            Text(
+                "🗺️ $label",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                color = SubwayPalette.Text,
+            )
         }
     }
 }
@@ -583,8 +686,8 @@ private fun MapButton(label: String, onClick: () -> Unit) {
         Modifier
             .size(52.dp)
             .clip(CircleShape)
-            .background(SubwayPalette.Card.copy(alpha = 0.96f))
-            .border(1.dp, SubwayPalette.Hairline, CircleShape)
+            .background(SubwayPalette.Card)
+            .border(1.dp, SubwayPalette.Line, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

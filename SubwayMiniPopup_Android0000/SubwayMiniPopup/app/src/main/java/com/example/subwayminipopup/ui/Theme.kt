@@ -1,5 +1,6 @@
 package com.example.subwayminipopup.ui
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -161,7 +162,10 @@ private val SubwayTypography: Typography = Typography().let { t ->
 fun SubwayTheme(fontScale: Float, light: Boolean = false, content: @Composable () -> Unit) {
     val base = LocalDensity.current
     CompositionLocalProvider(LocalDensity provides Density(base.density, base.fontScale * fontScale)) {
-        MaterialTheme(colorScheme = subwayColors(light), typography = SubwayTypography, content = content)
+        MaterialTheme(colorScheme = subwayColors(light), typography = SubwayTypography) {
+            // 바탕이 투명한 화면에서도 기본 글자색이 검정이 되지 않게
+            CompositionLocalProvider(LocalContentColor provides SubwayPalette.Text, content = content)
+        }
     }
 }
 

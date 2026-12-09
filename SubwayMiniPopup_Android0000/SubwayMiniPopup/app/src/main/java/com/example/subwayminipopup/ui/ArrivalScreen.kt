@@ -303,7 +303,7 @@ fun ArrivalScreen(pad: PaddingValues, requested: String?, onRequestHandled: () -
 @Composable
 fun ScreenTitle(title: String, subtitle: String) {
     Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall)
+        Text(title, style = MaterialTheme.typography.headlineSmall, color = SubwayPalette.Text)
         Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = SubwayPalette.SubText)
     }
 }

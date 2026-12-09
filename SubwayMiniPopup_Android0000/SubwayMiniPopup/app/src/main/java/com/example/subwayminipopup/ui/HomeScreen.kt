@@ -351,6 +351,7 @@ fun HomeScreen(
         Scaffold(
             modifier = Modifier.padding(bottom = pad.calculateBottomPadding()),
             containerColor = Color.Transparent,
+            contentColor = SubwayPalette.Text,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(snackbar) },
         ) { _ ->
