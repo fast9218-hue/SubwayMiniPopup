@@ -51,14 +51,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -164,7 +162,15 @@ fun NetworkMapView(
 ) {
     val model = remember(repo) { NetworkModel(repo) }
     val density = LocalDensity.current
-    val measurer = rememberTextMeasurer(cacheSize = 800)
+    // 역 이름은 휴대폰 기본 글자 붓(Paint)으로 직접 그림: 테두리(바탕색) → 글자, 지도 앱들이 쓰는 방식
+    val labelPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            strokeJoin = android.graphics.Paint.Join.ROUND
+            strokeCap = android.graphics.Paint.Cap.ROUND
+        }
+    }
+    val boldFace = remember { android.graphics.Typeface.DEFAULT_BOLD }
+    val mediumFace = remember { android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL) }
     var size by remember { mutableStateOf(IntSize.Zero) }
     var scale by remember { mutableFloatStateOf(0f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -248,10 +254,9 @@ fun NetworkMapView(
     val green = SubwayPalette.Green
     val amber = SubwayPalette.Amber
     val blue = SubwayPalette.Blue
-    val transferStyle = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = textColor)
-    val stopStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = textColor)
-    val badgeStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
-    val riverStyle = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = riverText, letterSpacing = 6.sp)
+    val bgArgb = bg.toArgb()
+    val textArgb = textColor.toArgb()
+    val riverTextArgb = riverText.toArgb()
 
     Box(Modifier.fillMaxSize()) {
         Canvas(
@@ -361,16 +366,29 @@ fun NetworkMapView(
                 Rect(size.width - buttonsPx + 4.dp.toPx(), size.height / 2f - btnH / 2, size.width.toFloat(), size.height / 2f + btnH / 2),
                 Rect(0f, size.height - (if (hasBottom) botH else 0) - padBottomPx, size.width.toFloat(), size.height.toFloat()),
             )
-            val halo = Stroke(4.dp.toPx(), join = StrokeJoin.Round)
+            val nc = drawContext.canvas.nativeCanvas
+            val tp = labelPaint
+            val haloW = 4.dp.toPx()
 
-            /** 글자 붙이기: 오른쪽 → 왼쪽 → 위 → 아래 중 빈 곳. [pill]이면 색 바탕, 아니면 글자 테두리(바탕색) */
-            fun place(stop: MapStop, layout: TextLayoutResult, gap: Float, pill: Color? = null, alpha: Float = 1f): Boolean {
+            /** 글자 종류: 0 갈아타는 역(굵게 15), 1 일반 역(13), 2 색 바탕 표시(굵게 13) */
+            fun font(kind: Int) {
+                tp.textSize = (if (kind == 0) 15.sp else 13.sp).toPx()
+                tp.typeface = if (kind == 1) mediumFace else boldFace
+                tp.letterSpacing = 0f
+            }
+
+            /** 글자 붙이기: 오른쪽 → 왼쪽 → 위 → 아래 중 빈 곳. [pill]이면 색 바탕 + 흰 글자, 아니면 바탕색 테두리 + 글자 */
+            fun place(stop: MapStop, text: String, kind: Int, gap: Float, pill: Color? = null, alpha: Float = 1f): Boolean {
+                font(kind)
+                val fm = tp.fontMetrics
+                val tw = tp.measureText(text)
+                val th = fm.descent - fm.ascent
                 val px = sx(stop.x)
                 val py = sy(stop.y)
-                val padH = if (pill != null) 7.dp.toPx() else 2.dp.toPx()
+                val padH = if (pill != null) 7.dp.toPx() else haloW / 2
                 val padV = if (pill != null) 3.dp.toPx() else 0f
-                val w = layout.size.width + padH * 2
-                val h = layout.size.height + padV * 2
+                val w = tw + padH * 2
+                val h = th + padV * 2
                 val cands = listOf(
                     Offset(px + gap, py - h / 2), Offset(px - gap - w, py - h / 2),
                     Offset(px - w / 2, py - gap - h), Offset(px - w / 2, py + gap),
@@ -381,13 +399,26 @@ fun NetworkMapView(
                     if (r.left < 0 || r.right > size.width || r.top < 0 || r.bottom > size.height) continue
                     if (placed.any { it.overlaps(r) }) continue
                     placed += r
-                    val tl = Offset(r.left + padH, r.top + padV)
+                    val bx = r.left + padH
+                    val by = r.top + padV - fm.ascent
+                    val a = (alpha * 255).toInt().coerceIn(0, 255)
                     if (pill != null) {
                         drawRoundRect(pill, r.topLeft, r.size, CornerRadius(h / 2, h / 2), alpha = alpha)
+                        tp.style = android.graphics.Paint.Style.FILL
+                        tp.color = android.graphics.Color.WHITE
+                        tp.alpha = a
+                        nc.drawText(text, bx, by, tp)
                     } else {
-                        drawText(layout, color = bg, topLeft = tl, alpha = alpha, drawStyle = halo)
+                        tp.style = android.graphics.Paint.Style.STROKE
+                        tp.strokeWidth = haloW
+                        tp.color = bgArgb
+                        tp.alpha = a
+                        nc.drawText(text, bx, by, tp)
+                        tp.style = android.graphics.Paint.Style.FILL
+                        tp.color = textArgb
+                        tp.alpha = a
+                        nc.drawText(text, bx, by, tp)
                     }
-                    drawText(layout, topLeft = tl, alpha = alpha)
                     return true
                 }
                 return false
@@ -396,19 +427,19 @@ fun NetworkMapView(
             fun inView(s: MapStop) = vis.contains(Offset(sx(s.x), sy(s.y)))
 
             // 먼저: 지금 역 · 목적지 · 경로의 출발/환승/도착
-            liveStop?.let { s -> if (inView(s)) place(s, measurer.measure("지금 ${s.name}", badgeStyle), gap, green) }
+            liveStop?.let { s -> if (inView(s)) place(s, "지금 ${s.name}", 2, gap, green) }
             if (routeOn) {
                 for ((s, kind) in routeStops) {
                     if (s === liveStop || !inView(s)) continue
                     val (label, c) = when (kind) {
                         0 -> "출발 ${s.name}" to green
                         1 -> "환승 ${s.name}" to blue
-                        else -> "🎯 ${s.name}" to amber
+                        else -> "도착 ${s.name}" to amber
                     }
-                    place(s, measurer.measure(label, badgeStyle), gap, c)
+                    place(s, label, 2, gap, c)
                 }
             } else {
-                destStop?.let { s -> if (s !== liveStop && inView(s)) place(s, measurer.measure("🎯 ${s.name}", badgeStyle), gap, amber) }
+                destStop?.let { s -> if (s !== liveStop && inView(s)) place(s, "목적지 ${s.name}", 2, gap, amber) }
             }
             // 다음: 갈아타는 역 (노선 많은 역부터)
             if (kmDp >= FAR_KM_DP) {
@@ -418,7 +449,7 @@ fun NetworkMapView(
                     .sortedByDescending { it.families.size }
                 for (s in trans) {
                     if (!inView(s)) continue
-                    place(s, measurer.measure(s.name, transferStyle), gap, alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
+                    place(s, s.name, 0, gap, alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
                 }
             }
             // 그다음: 나머지 역 (가까이 확대했을 때, 또는 고른 노선)
@@ -427,22 +458,30 @@ fun NetworkMapView(
                     if (s.isTransfer || s === liveStop || s === destStop || s in routeSet) continue
                     if (highlight != null && highlight !in s.families && !showDots) continue
                     if (!inView(s)) continue
-                    place(s, measurer.measure(s.name, stopStyle), lineW * 0.5f + 6.dp.toPx(), alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
+                    place(s, s.name, 1, lineW * 0.5f + 6.dp.toPx(), alpha = if (routeOn && s !in routeAll) 0.55f else 1f)
                 }
             }
             // 마지막: '한강' 글자 (빈 곳이 있으면)
             if (kmDp in 4f..90f) {
+                tp.textSize = 14.sp.toPx()
+                tp.typeface = boldFace
+                tp.letterSpacing = 0.45f
+                tp.style = android.graphics.Paint.Style.FILL
+                tp.color = riverTextArgb
+                val fm = tp.fontMetrics
+                val tw = tp.measureText("한강")
+                val th = fm.descent - fm.ascent
                 val n = model.riverXs.size
                 for (frac in listOf(0.42f, 0.72f, 0.18f)) {
                     val i = (n * frac).toInt().coerceIn(0, n - 1)
-                    val layout = measurer.measure("한강", riverStyle)
-                    val c = Offset(sx(model.riverXs[i]) - layout.size.width / 2f, sy(model.riverYs[i]) - layout.size.height / 2f)
-                    val r = Rect(c, Size(layout.size.width.toFloat(), layout.size.height.toFloat()))
+                    val c = Offset(sx(model.riverXs[i]) - tw / 2f, sy(model.riverYs[i]) - th / 2f)
+                    val r = Rect(c, Size(tw, th))
                     if (r.left < 0 || r.right > size.width || placed.any { it.overlaps(r) }) continue
                     placed += r
-                    drawText(layout, topLeft = c)
+                    nc.drawText("한강", c.x, c.y - fm.ascent, tp)
                     break
                 }
+                tp.letterSpacing = 0f
             }
         }
 
