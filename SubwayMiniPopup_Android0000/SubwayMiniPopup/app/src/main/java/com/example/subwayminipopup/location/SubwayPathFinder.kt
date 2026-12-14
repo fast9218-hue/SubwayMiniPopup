@@ -50,21 +50,45 @@ class SubwayPathFinder(private val repo: StationRepository) {
     }
 
     /**
-     * 빠른 길 / 환승 적은 길 / 역 적은 길 중 서로 다른 경로만 모아서 돌려줌.
-     * 같은 선로(1호선 경인/경부, 5호선 갈래 등)를 쓰는 같은 경로이거나,
-     * 이미 고른 경로보다 시간·환승·역 수 어느 것도 나은 게 없으면 합칩니다.
+     * 고를 수 있는 길 여러 개 (최대 [MAX_OPTIONS]개, 빠른 순).
+     * - 빠른 길 / 환승 적은 길 / 역 적은 길
+     * - 그 길들이 갈아타는 역을 하나씩 빼고 다시 찾은 '다른 길' (예: 제물포→을지로입구: 시청 환승 / 신도림 환승)
+     * 너무 오래 걸리는 길(가장 빠른 길의 1.6배 + 15분 넘게)은 뺌.
      */
     fun options(origin: Station, destinationName: String): List<RouteOption> {
-        val groups = ArrayList<Pair<RoutePlan, MutableList<RouteMode>>>()
+        val target = StationRepository.cleanName(destinationName)
+        val found = LinkedHashMap<String, Pair<RoutePlan, MutableList<RouteMode>>>()
         for (mode in RouteMode.entries) {
             val p = plan(origin, destinationName, mode) ?: continue
-            val key = routeKey(p)
-            val same = groups.firstOrNull { (q, _) ->
-                routeKey(q) == key || (q.totalSeconds <= p.totalSeconds && q.transfers <= p.transfers && q.totalStops <= p.totalStops)
-            }
-            if (same != null) same.second.add(mode) else groups.add(p to mutableListOf(mode))
+            found.getOrPut(routeKey(p)) { p to ArrayList() }.second.add(mode)
         }
-        return groups.map { (p, modes) -> RouteOption(p, modes) }
+        if (found.isEmpty()) return emptyList()
+        val best = found.values.minOf { it.first.totalSeconds }
+        val limit = (best * 1.6).toInt() + 900
+        // 갈아타는 역을 하나씩 빼 보며 다른 길 찾기 (몇 번만)
+        val queue = ArrayDeque(found.values.map { it.first })
+        val tried = HashSet<Set<String>>()
+        var searches = 0
+        while (queue.isNotEmpty() && searches < 8 && found.size < MAX_OPTIONS + 2) {
+            val p = queue.removeFirst()
+            val via = viaOf(p)
+            for (t in via) {
+                val banned = setOf(t)
+                if (!tried.add(banned)) continue
+                searches++
+                val q = search(origin, target, RouteMode.FAST, allowed = null, banned = banned) ?: continue
+                if (q.totalSeconds > limit) continue
+                val k = routeKey(q)
+                if (k !in found) {
+                    found[k] = q to ArrayList()
+                    queue.addLast(q)
+                }
+            }
+        }
+        return found.values
+            .sortedWith(compareBy<Pair<RoutePlan, MutableList<RouteMode>>> { it.first.totalSeconds }.thenBy { it.first.transfers })
+            .take(MAX_OPTIONS)
+            .map { (p, modes) -> RouteOption(p, modes, viaOf(p)) }
     }
 
     private fun routeKey(p: RoutePlan): String =
@@ -77,12 +101,27 @@ class SubwayPathFinder(private val repo: StationRepository) {
         RouteMode.FEW_STOPS -> if (edge.transfer) STOPS_MODE_TRANSFER_COST else STOPS_MODE_STOP_COST
     }
 
-    /** [origin]에서 [destinationName](역 이름)까지의 경로. 못 찾으면 null. */
-    fun plan(origin: Station, destinationName: String, mode: RouteMode = RouteMode.FAST): RoutePlan? {
+    /**
+     * [origin]에서 [destinationName](역 이름)까지의 경로. 못 찾으면 null.
+     * [via]가 있으면 그 역들에서만 갈아탐(고정한 길). 그 길로 갈 수 없게 됐으면(지나쳤거나 다른 열차) 보통 길로.
+     */
+    fun plan(origin: Station, destinationName: String, mode: RouteMode = RouteMode.FAST, via: List<String>? = null): RoutePlan? {
         val target = StationRepository.cleanName(destinationName)
         if (target.isBlank()) return null
         if (origin.cleanName == target) return RoutePlan(origin, emptyList(), 0)
+        val free = search(origin, target, mode, allowed = null, banned = null)
+        if (via == null) return free
+        val fixed = search(origin, target, RouteMode.FAST, allowed = via.toSet(), banned = null) ?: return free
+        // 고정한 길이 지금 위치에서 터무니없이 돌아가면(이미 지나침) 보통 길로
+        if (free != null && fixed.totalSeconds > free.totalSeconds * 2 + 900) return free
+        return fixed
+    }
 
+    /**
+     * 다익스트라. [allowed]가 있으면 그 이름의 역에서만 다른 노선으로 갈아탐,
+     * [banned]가 있으면 그 이름의 역에서는 갈아타지 않음. (같은 계열 노선끼리 바꾸는 건 늘 허용)
+     */
+    private fun search(origin: Station, target: String, mode: RouteMode, allowed: Set<String>?, banned: Set<String>?): RoutePlan? {
         val dist = HashMap<String, Int>()
         val prev = HashMap<String, Station>()
         val pq = PriorityQueue<Pair<Station, Int>>(compareBy { it.second })
@@ -97,6 +136,10 @@ class SubwayPathFinder(private val repo: StationRepository) {
                 break
             }
             for (e in adjacency[node.id].orEmpty()) {
+                if (e.transfer && e.to.shortLine != node.shortLine) {
+                    if (allowed != null && node.cleanName !in allowed) continue
+                    if (banned != null && node.cleanName in banned) continue
+                }
                 // 출발역에서 같은 계열 노선(예: 1호선 ↔ 1호선(경부))으로 바꾸는 건 '어느 열차를 타느냐'일 뿐이라 비용 0
                 val edgeCost = if (e.transfer && node.id == origin.id && e.to.shortLine == origin.shortLine) 0 else cost(e, mode)
                 val nc = cost + edgeCost
@@ -172,6 +215,18 @@ class SubwayPathFinder(private val repo: StationRepository) {
     }
 
     companion object {
+        /** 경로 후보 최대 개수 */
+        const val MAX_OPTIONS = 4
+
+        /** 이 길에서 다른 노선으로 갈아타는 역 이름 차례 */
+        fun viaOf(p: RoutePlan): List<String> {
+            val out = ArrayList<String>()
+            val segs = p.segments
+            if (p.startsWithTransfer && segs.isNotEmpty()) out += segs[0].from.cleanName
+            for (i in 1 until segs.size) if (segs[i].shortLine != segs[i - 1].shortLine) out += segs[i].from.cleanName
+            return out.distinct()
+        }
+
         /** 역 정차 시간 */
         const val DWELL_SEC = 30.0
         /** 환승 시간 (이동 + 대기) */

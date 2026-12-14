@@ -29,6 +29,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.widget.Toast
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import androidx.compose.runtime.getValue
@@ -38,8 +39,11 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.subwayminipopup.bus.BusApi
 import com.example.subwayminipopup.bus.BusRide
-import com.example.subwayminipopup.bus.BusRideTracker
+import com.example.subwayminipopup.bus.BusLegTracker
+import com.example.subwayminipopup.bus.MyTrip
+import com.example.subwayminipopup.bus.TripLeg
 import com.example.subwayminipopup.data.AppPrefs
+import com.example.subwayminipopup.data.CrashLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -72,6 +76,12 @@ object LiveStore {
     var simulating by mutableStateOf(false)
     /** 팝업에서 호선을 바꾸거나 환승으로 자동 변경됐을 때 앱 화면에 반영 */
     var selectedLine by mutableStateOf<String?>(null)
+    /** 내가 정한 길 안내 중: 길 이름 / 지금 구간 번호(0부터) */
+    var tripName by mutableStateOf<String?>(null)
+    /** 사용자가 ✕로 전광판만 닫음 (안내는 계속) */
+    var popupClosed by mutableStateOf(false)
+    var tripLeg by mutableStateOf(0)
+    var tripLegs by mutableStateOf<List<String>>(emptyList())
 }
 
 class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayController.Listener {
@@ -87,6 +97,12 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         const val ACTION_START_BUS = "com.example.subwayminipopup.START_BUS"
         /** 버스 안내만 끝내고 지하철 안내로 */
         const val ACTION_STOP_BUS = "com.example.subwayminipopup.STOP_BUS"
+        /** 내가 정한 길 안내 시작 (길은 AppPrefs.activeTrip에 미리 저장) */
+        const val ACTION_START_TRIP = "com.example.subwayminipopup.START_TRIP"
+        /** 다음 구간으로 넘기기 */
+        const val ACTION_NEXT_LEG = "com.example.subwayminipopup.NEXT_LEG"
+        /** 길 안내 끝내기 (지하철 안내로) */
+        const val ACTION_STOP_TRIP = "com.example.subwayminipopup.STOP_TRIP"
         const val ACTION_SET_LINE = "com.example.subwayminipopup.SET_LINE"
         const val ACTION_SET_DESTINATION = "com.example.subwayminipopup.SET_DESTINATION"
         const val ACTION_SET_STYLE = "com.example.subwayminipopup.SET_STYLE"
@@ -102,6 +118,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         const val EXTRA_DESTINATION = "extra_destination"
 
         private const val TICK_MS = 5_000L
+        /** 구간 내릴 곳에 도착하고 이만큼 지나면 다음 구간으로 */
+        private const val LEG_SWITCH_MS = 20_000L
         /** 위치 확인 간격 (배터리 아끼기) */
         private const val INTERVAL_NEAR_MS = 2_000L
         private const val INTERVAL_SEARCH_MS = 3_000L
@@ -127,7 +145,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 ACTION_SET_DESTINATION -> i.putExtra(EXTRA_DESTINATION, extra)
             }
             if (action == ACTION_START || action == ACTION_START_SIMULATION || action == ACTION_START_AUTO ||
-                action == ACTION_START_COMMUTE || action == ACTION_START_BUS
+                action == ACTION_START_COMMUTE || action == ACTION_START_BUS || action == ACTION_START_TRIP
             ) {
                 ContextCompat.startForegroundService(context, i)
             } else if (isRunning) {
@@ -156,6 +174,12 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private var simSteps: List<SimStep> = emptyList()
     private var simIndex = 0
     private var screenLocked = false
+    /** ✕로 전광판만 닫았으면 자동으로 다시 띄우지 않음 (안내는 계속). 직접 '전광판 보이기'나 새로 켤 때만 다시 */
+    private var popupClosed = false
+        set(v) {
+            field = v
+            LiveStore.popupClosed = v
+        }
     private var receiverRegistered = false
     /** 같은 알림 중복 방지 (30분 지나면 다시 울릴 수 있음) */
     private val firedAlertKeys = HashMap<String, Long>()
@@ -177,7 +201,15 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     private var pendingCommuteCheck = false
 
     /** 버스 타고 가는 중이면 지하철 계산 대신 이걸로 */
-    private var bus: BusRideTracker? = null
+    private var bus: BusLegTracker? = null
+
+    /** 내가 정한 길 (버스·지하철 이어서) */
+    private var trip: MyTrip? = null
+    private var legIndex = 0
+    private var legDoneAt = 0L
+    /** 지하철 구간에서 사용자가 정한 환승역 (그 구간 도착역에만) */
+    private var tripVia: List<String>? = null
+    private var tripViaDest: String? = null
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var busArrivalAt = 0L
     private var busArrivalCount = 0
@@ -199,15 +231,23 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 LiveStore.selectedLine = v
             }
         }
+        CrashLog.install(this)
         Notifier.ensureChannels(this)
         if (!startForegroundSafely()) {
+            // 휴대폰이 멈춘 뒤 다시 살리려 했는데 막힘 → 켜 두던 중이었으면 '눌러서 다시 켜기' 알림
+            if (prefs.serviceWanted) Notifier.postRestartPrompt(this)
             stopSelf()
             return
         }
+        prefs.serviceWanted = true
+        getSystemService(android.app.NotificationManager::class.java)?.cancel(Notifier.ID_RESTART)
         isRunning = true
         LiveStore.running = true
         engine.setLockedFamily(prefs.selectedLine, now())
         engine.setRouteMode(prefs.routeMode, now())
+        engine.viaFor = { d ->
+            if (tripVia != null && StationRepository.cleanName(d) == tripViaDest) tripVia else prefs.routeVia(d)
+        }
         engine.setDestination(prefs.destination, now())
         tts = TextToSpeech(this, this)
         ensureOverlay()
@@ -236,12 +276,29 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         when (intent?.action) {
             ACTION_STOP -> {
                 prefs.busRide = null
+                clearTrip()
+                prefs.serviceWanted = false
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START_BUS -> {
+            ACTION_START_TRIP -> {
+                popupClosed = false
                 ensureOverlay()
                 if (simulating) stopSimulation()
+                startTrip()
+                startLocationUpdates()
+                Notifier.cancelBoarding(this)
+            }
+            ACTION_NEXT_LEG -> if (trip != null) advanceLeg(manual = true)
+            ACTION_STOP_TRIP -> {
+                clearTrip()
+                if (bus != null) stopBus() else publish(engine.recompute(now()) ?: state ?: SubwayRouteState())
+            }
+            ACTION_START_BUS -> {
+                popupClosed = false
+                ensureOverlay()
+                if (simulating) stopSimulation()
+                clearTrip()
                 startBus()
                 startLocationUpdates()
                 Notifier.cancelBoarding(this)
@@ -261,8 +318,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 state?.let { adjustInterval(it, force = true) }
             }
             ACTION_SET_ROUTE_MODE -> {
+                // 고르는 방식이나 '고정한 길'이 바뀜 → 다시 계산
                 firedAlertKeys.clear()
-                engine.setRouteMode(prefs.routeMode, now())?.let { publish(it) }
+                engine.setRouteMode(prefs.routeMode, now())
+                engine.refreshRoute(now())?.let { publish(it) }
             }
             ACTION_REVERSE -> onReverse()
             ACTION_DISMISS_ALERT -> {
@@ -271,24 +330,35 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             }
             ACTION_SHOW_POPUP, ACTION_ENSURE_POPUP -> {
                 screenLocked = false
+                // 앱을 열 때(ENSURE)는 닫아 둔 전광판을 그대로 둠, '전광판 보이기'(SHOW)를 누르면 다시 띄움
+                if (intent.action == ACTION_SHOW_POPUP && popupClosed) {
+                    popupClosed = false
+                    updateNotification(state, force = true)
+                }
                 ensureOverlay()
                 overlay?.reveal(expand = intent.action == ACTION_SHOW_POPUP)
                 state?.let { overlay?.render(it, prefs.alertTts) }
             }
             ACTION_START_SIMULATION -> {
+                popupClosed = false
                 ensureOverlay()
                 startSimulation()
             }
             else -> { // START, START_AUTO, START_COMMUTE, 시스템 재시작(null)
                 if (intent?.action == ACTION_START_COMMUTE) pendingCommuteCheck = true
+                // 직접 켰으면 닫아 둔 전광판도 다시 (탑승 감지로 저절로 켜진 건 그대로)
+                if (intent?.action == ACTION_START || intent?.action == ACTION_START_COMMUTE) popupClosed = false
                 ensureOverlay()
                 if (simulating) stopSimulation()
                 when {
-                    // 시스템이 다시 살렸는데 버스 타던 중이었으면 이어서
+                    // 시스템이 다시 살렸는데 정한 길·버스 안내 중이었으면 이어서
+                    intent?.action == null && prefs.activeTrip != null && trip == null -> startTrip()
                     intent?.action == null && prefs.busRide != null && bus == null -> startBus()
-                    // 지하철을 직접 켠 경우에만 버스 안내를 끝냄 (탑승 감지 자동 켜기는 버스에서도 와서 무시)
-                    (intent?.action == ACTION_START || intent?.action == ACTION_START_COMMUTE) && bus != null ->
-                        stopBus(publishSubway = false)
+                    // 지하철을 직접 켠 경우에만 버스·길 안내를 끝냄 (탑승 감지 자동 켜기는 버스에서도 와서 무시)
+                    intent?.action == ACTION_START || intent?.action == ACTION_START_COMMUTE -> {
+                        clearTrip()
+                        if (bus != null) stopBus(publishSubway = false)
+                    }
                 }
                 startLocationUpdates()
                 Notifier.cancelBoarding(this)
@@ -323,12 +393,17 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         super.onDestroy()
     }
 
+    /** 팝업을 붙인 시각 (붙은 직후엔 아직 화면에 안 붙었다고 나올 수 있어서) */
+    private var overlayAt = 0L
+
     private fun ensureOverlay() {
+        if (popupClosed) return
         if (overlay == null && Settings.canDrawOverlays(this)) {
             val o = OverlayController(this, prefs, repo.families, this)
             try {
                 o.show()
                 overlay = o
+                overlayAt = now()
                 state?.let { o.render(it, prefs.alertTts) }
             } catch (_: Exception) {
                 // 팝업 권한이 막혀도 알림·진동·음성 안내는 계속 동작
@@ -441,6 +516,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 engine.onMotionStatus(detector.isMoving, detector.lastSampleMs)
                 engine.tick(now())?.let { publish(it) }
             }
+            state?.let { maybeAdvanceLeg(it) }
             handler.postDelayed(this, TICK_MS)
         }
     }
@@ -458,6 +534,12 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             screenLocked = false
             updateNotification(state, force = true)
         }
+        // 휴대폰(시스템 화면)이 팝업 창을 떼어 버렸으면 새로 붙임
+        val o = overlay
+        if (o != null && !o.isAttached && now() - overlayAt > 4_000L) {
+            o.remove()
+            overlay = null
+        }
         ensureOverlay()
         overlay?.setVisible(true)
     }
@@ -474,6 +556,7 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         announceStation(s)
         adjustInterval(s)
         CommuteWidget.pushState(this, s, running = true)
+        maybeAdvanceLeg(s)
     }
 
     private fun updateNotification(s: SubwayRouteState?, force: Boolean = false) {
@@ -498,15 +581,21 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         }
         if (level == DestinationAlertLevel.NONE || s.isPreviewMode) return
         val station = s.currentStation?.cleanName ?: return
-        val key = "${level}_${station}_${s.destinationName}_${s.nextTransferStation}"
+        // 환승역에 '도착'(위치로 확인)과 '이번 역'(추정)은 같은 알림으로 한 번만
+        val atXfer = level == DestinationAlertLevel.AT_TRANSFER ||
+            (level == DestinationAlertLevel.APPROACHING_TRANSFER && (s.stopsToTransfer ?: 9) <= 0)
+        val key = if (atXfer) "XFER_NOW_${station}_${s.destinationName}" else "${level}_${station}_${s.destinationName}_${s.nextTransferStation}"
         val firedAt = firedAlertKeys[key]
         if (firedAt != null && now() - firedAt < ALERT_REPEAT_MS) return
         firedAlertKeys[key] = now()
 
         val (title, body) = alertTexts(s)
+        // 갈아탈 역 바로 앞·도착도 내려야 하는 순간이라 목적지처럼 강하게
+        val transferNow = level == DestinationAlertLevel.AT_TRANSFER ||
+            (level == DestinationAlertLevel.APPROACHING_TRANSFER && (s.stopsToTransfer ?: 9) <= 1)
         val strong = prefs.alertStrong && (level == DestinationAlertLevel.APPROACHING ||
-            level == DestinationAlertLevel.ARRIVED || level == DestinationAlertLevel.PASSED)
-        if (prefs.alertVibrate) vibrate(level)
+            level == DestinationAlertLevel.ARRIVED || level == DestinationAlertLevel.PASSED || transferNow)
+        if (prefs.alertVibrate) vibrate(if (transferNow) DestinationAlertLevel.ARRIVED else level)
         if (prefs.alertHeadsUp || strong) Notifier.postAlert(this, title, body, strong, s.lineColorHex)
         if (prefs.alertTts) speak(spokenText(s), key, flush = true)
         overlay?.flash(level)
@@ -640,11 +729,16 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
             DestinationAlertLevel.ARRIVED -> "🎯 ${dest}역 도착!" to ("지금 내리세요." + (s.quickExitShort?.let { " 빠른 하차 $it" } ?: ""))
             DestinationAlertLevel.APPROACHING_TRANSFER -> {
                 val n = s.stopsToTransfer ?: 0
-                (if (n > 0) "🔁 ${n}정거장 후 환승" else "🔁 곧 환승") to
-                    "${s.nextTransferStation}역에서 ${s.nextTransferLine ?: ""}$bound(으)로 갈아타세요$door$est"
+                val t = s.nextTransferStation ?: ""
+                val to = "${s.nextTransferLine ?: ""}$bound".trim()
+                when {
+                    n <= 0 -> "🔁 이번 역 ${t}에서 내리세요" to "내려서 $to(으)로 갈아타세요$door$est"
+                    n == 1 -> "🔁 다음 역 ${t}에서 내려요" to "내릴 준비를 하세요. $to(으)로 갈아탑니다$door$est"
+                    else -> "🔁 ${n}정거장 후 ${t} 환승" to "${t}역에서 $to(으)로 갈아타세요$door$est"
+                }
             }
             DestinationAlertLevel.AT_TRANSFER ->
-                "🔁 ${s.currentStation?.cleanName}역 환승" to "${s.nextTransferLine ?: s.shortLine}$bound 열차로 갈아타세요$door"
+                "🔁 ${s.currentStation?.cleanName}역 · 지금 내리세요" to "${s.nextTransferLine ?: s.shortLine}$bound 열차로 갈아타세요$door"
             DestinationAlertLevel.PASSED ->
                 "⚠️ 목적지를 지나쳤어요" to "${dest}역을 지나쳤습니다. 다음 역에서 내려 반대 방향 열차를 타세요."
             DestinationAlertLevel.WRONG_DIRECTION ->
@@ -695,10 +789,16 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
                 else "${n}정거장 후 목적지인 ${dest}역입니다. 내리실 준비를 하세요.$qe"
             }
             DestinationAlertLevel.ARRIVED -> "이번 역은 목적지인 ${dest}역입니다. 지금 내리세요."
-            DestinationAlertLevel.APPROACHING_TRANSFER ->
-                "${s.stopsToTransfer ?: 1}정거장 후 ${s.nextTransferStation}역에서 ${s.nextTransferLine}$bound 열차로 갈아타세요.$door"
+            DestinationAlertLevel.APPROACHING_TRANSFER -> {
+                val n = s.stopsToTransfer ?: 1
+                when {
+                    n <= 0 -> "이번 역은 환승역인 ${s.nextTransferStation}역입니다. 지금 내려서 ${s.nextTransferLine}$bound 열차로 갈아타세요.$door"
+                    n == 1 -> "다음 역은 환승역인 ${s.nextTransferStation}역입니다. 내리실 준비를 하세요. ${s.nextTransferLine}$bound 열차로 갈아탑니다.$door"
+                    else -> "${n}정거장 후 ${s.nextTransferStation}역에서 ${s.nextTransferLine}$bound 열차로 갈아타세요.$door"
+                }
+            }
             DestinationAlertLevel.AT_TRANSFER ->
-                "이번 역은 환승역인 ${s.currentStation?.cleanName}역입니다. ${s.nextTransferLine ?: s.shortLine}$bound 열차로 갈아타세요.$door"
+                "이번 역은 환승역인 ${s.currentStation?.cleanName}역입니다. 지금 내려서 ${s.nextTransferLine ?: s.shortLine}$bound 열차로 갈아타세요.$door"
             DestinationAlertLevel.PASSED -> "목적지인 ${dest}역을 지나쳤습니다. 다음 역에서 내려 반대 방향 열차를 타세요."
             DestinationAlertLevel.WRONG_DIRECTION -> "${dest} 방향과 반대로 가고 있는 것 같습니다. 열차 방향을 확인하세요."
             DestinationAlertLevel.NONE -> ""
@@ -780,9 +880,117 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
 
     // ───────────────────────── 버스 ─────────────────────────
 
+    // ───────────────────────── 내가 정한 길 ─────────────────────────
+
+    private fun startTrip() {
+        val t = MyTrip.fromJsonString(prefs.activeTrip) ?: return
+        trip = t
+        LiveStore.tripName = t.name
+        LiveStore.tripLegs = t.legs.map { it.label }
+        startLeg(prefs.activeTripLeg.coerceIn(0, t.legs.lastIndex))
+    }
+
+    private fun startLeg(i: Int) {
+        val t = trip ?: return
+        val leg = t.legs.getOrNull(i) ?: return finishTrip()
+        legIndex = i
+        legDoneAt = 0L
+        prefs.activeTripLeg = i
+        LiveStore.tripLeg = i
+        previewOffset = 0
+        firedAlertKeys.clear()
+        lastAnnouncedStationId = null
+        when (leg) {
+            is TripLeg.Bus -> {
+                tripVia = null
+                tripViaDest = null
+                val b = BusLegTracker(leg.rides, prefs.alertStopsBefore)
+                bus = b
+                busArrivalAt = 0L
+                busArrivalCount = 0
+                stopMotion()
+                publish(b.state(now()))
+                fetchBusArrival(b)
+            }
+            is TripLeg.Subway -> {
+                // 버스에서 내려 지하철로 갈아타면 지하철 계산을 새로 시작 (버스 타는 동안 위치를 안 받았으므로)
+                if (bus != null || i > 0) engine.reset()
+                bus = null
+                prefs.busRide = null
+                tripVia = leg.via
+                tripViaDest = StationRepository.cleanName(leg.to)
+                if (prefs.motionCounting) startMotion()
+                prefs.destination = leg.to
+                engine.setDestination(leg.to, now())?.let { publish(it) }
+                    ?: publish(SubwayRouteState(destinationName = leg.to, statusMessage = "🚇 ${leg.from}역에서 지하철을 타세요 · ${leg.to}까지 안내"))
+            }
+        }
+    }
+
+    /** 구간 끝(내릴 곳 도착)이면 잠시 뒤 다음 구간으로 */
+    private fun maybeAdvanceLeg(s: SubwayRouteState) {
+        val t = trip ?: return
+        val leg = t.legs.getOrNull(legIndex) ?: return
+        val done = when (leg) {
+            is TripLeg.Bus -> s.isBus && (s.alertLevel == DestinationAlertLevel.ARRIVED || s.alertLevel == DestinationAlertLevel.PASSED)
+            is TripLeg.Subway -> !s.isBus && s.alertLevel == DestinationAlertLevel.ARRIVED &&
+                s.destinationName?.let { StationRepository.cleanName(it) } == StationRepository.cleanName(leg.to)
+        }
+        if (!done) return
+        if (legDoneAt == 0L) legDoneAt = now()
+        val waitMs = if (s.alertLevel == DestinationAlertLevel.PASSED) 0L else LEG_SWITCH_MS
+        if (now() - legDoneAt >= waitMs) handler.post { if (trip === t && legIndex == t.legs.indexOf(leg)) advanceLeg(manual = false) }
+    }
+
+    private fun advanceLeg(manual: Boolean) {
+        val t = trip ?: return
+        val next = legIndex + 1
+        if (next >= t.legs.size) {
+            finishTrip()
+            return
+        }
+        val leg = t.legs[next]
+        val (title, body, spoken) = when (leg) {
+            is TripLeg.Bus -> Triple(
+                "🚌 다음: ${leg.routeNames}번 타기",
+                "${leg.boardName}에서 타서 ${leg.alightName}에서 내려요",
+                "다음은 버스입니다. ${leg.boardName}에서 ${leg.routeNames.replace("·", ", ")}번 버스를 타세요.",
+            )
+            is TripLeg.Subway -> Triple(
+                "🚇 다음: ${leg.from}역에서 지하철",
+                "${leg.to}까지 안내할게요" + if (leg.via.isNotEmpty()) " · ${leg.via.joinToString(", ")}에서 갈아타기" else "",
+                "다음은 지하철입니다. ${leg.from}역에서 타서 ${leg.to}역까지 안내합니다.",
+            )
+        }
+        if (!manual) {
+            if (prefs.alertVibrate) vibrate(DestinationAlertLevel.APPROACHING_TRANSFER)
+            if (prefs.alertHeadsUp) Notifier.postAlert(this, title, body, false, null)
+            if (prefs.alertTts) speak(spoken, "leg_$next", flush = false)
+        }
+        startLeg(next)
+    }
+
+    private fun finishTrip() {
+        val name = trip?.name
+        clearTrip()
+        if (name != null && prefs.alertTts) speak("$name 안내를 마칩니다.", "trip_end", flush = false)
+    }
+
+    private fun clearTrip() {
+        trip = null
+        tripVia = null
+        tripViaDest = null
+        legDoneAt = 0L
+        prefs.activeTrip = null
+        prefs.activeTripLeg = 0
+        LiveStore.tripName = null
+        LiveStore.tripLeg = 0
+        LiveStore.tripLegs = emptyList()
+    }
+
     private fun startBus() {
         val ride = BusRide.fromJsonString(prefs.busRide) ?: return
-        bus = BusRideTracker(ride, prefs.alertStopsBefore)
+        bus = BusLegTracker(listOf(ride), prefs.alertStopsBefore)
         busArrivalAt = 0L
         busArrivalCount = 0
         previewOffset = 0
@@ -794,6 +1002,8 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     }
 
     private fun stopBus(publishSubway: Boolean = true) {
+        // 정한 길 안내 중에 버스만 끄면 길 안내도 끝냄
+        if (trip != null) clearTrip()
         bus = null
         prefs.busRide = null
         previewOffset = 0
@@ -804,15 +1014,24 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         }
     }
 
-    /** 버스를 기다리는 동안 30초마다 '몇 분 뒤 오는지' (최대 40번) */
-    private fun fetchBusArrival(b: BusRideTracker) {
+    /** 버스를 기다리는 동안 30초마다 '몇 분 뒤 오는지' (최대 40번). 탈 수 있는 버스가 여러 대면 빠른 순으로 */
+    private fun fetchBusArrival(b: BusLegTracker) {
         if (!b.isWaiting || busArrivalCount >= 40) return
         val key = prefs.busApiKey
         if (key.isBlank() || now() - busArrivalAt < 30_000L) return
         busArrivalAt = now()
         busArrivalCount++
         io.launch {
-            val text = runCatching { BusApi(key).arrivalFor(b.ride.board, b.ride.route) }.getOrNull()
+            val text = runCatching {
+                val all = BusApi(key).arrivals(b.rides.first().board).items
+                val mine = b.rides.mapNotNull { r -> all.firstOrNull { it.routeId == r.route.id || it.routeName == r.route.name } }
+                    .sortedBy { it.sortSec }
+                when {
+                    mine.isEmpty() -> null
+                    b.rides.size == 1 -> mine.first().first
+                    else -> mine.take(3).joinToString(" · ") { "${it.routeName}번 ${it.first.substringBefore(" ·")}" }
+                }
+            }.getOrNull()
             handler.post {
                 if (bus === b && b.isWaiting && text != b.waitingInfo) {
                     b.waitingInfo = text
@@ -844,6 +1063,10 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
     }
 
     private fun applyDestination(name: String?) {
+        // 정한 길 안내 중에 다른 목적지를 고르면 길 안내는 끝냄
+        val leg = trip?.legs?.getOrNull(legIndex)
+        if (trip != null && (leg !is TripLeg.Subway || name == null ||
+                StationRepository.cleanName(name) != StationRepository.cleanName(leg.to))) clearTrip()
         firedAlertKeys.clear()
         engine.setDestination(name, now())?.let { publish(it) }
             ?: state?.let { publish(it.copy(destinationName = name)) }
@@ -856,9 +1079,19 @@ class SubwayOverlayService : Service(), TextToSpeech.OnInitListener, OverlayCont
         engine.reverseDirection(now())?.let { publish(it) }
     }
 
+    /** ✕: 전광판만 닫고 안내(소리·진동·알림)는 계속. 완전히 끄기는 알림의 '종료'나 앱의 '끄기' */
     override fun onClose() {
-        prefs.busRide = null
-        stopSelf()
+        popupClosed = true
+        handler.removeCallbacks(previewReset)
+        previewOffset = 0
+        overlay?.remove()
+        overlay = null
+        updateNotification(state, force = true)
+        Toast.makeText(
+            this,
+            "전광판만 닫았어요. 안내는 계속돼요.\n다시 보기: 알림의 ‘전광판 보이기’\n완전히 끄기: 알림의 ‘종료’",
+            Toast.LENGTH_LONG,
+        ).show()
     }
 
     override fun onToggleTts() {

@@ -49,6 +49,10 @@ class BusRideTracker(val ride: BusRide, var alertStopsBefore: Int = 2) {
     private var signalWeak = false
 
     val isWaiting: Boolean get() = !boarded
+    val isOffRoute: Boolean get() = offRoute
+    /** 최근 위치가 이 노선에서 얼마나 떨어져 있었는지 (평균, m). 여러 버스 중 탄 버스 고르기용 */
+    var distEma: Double = 0.0
+        private set
 
     fun onFix(fix: Fix): SubwayRouteState {
         lastFixMs = fix.timeMs
@@ -62,6 +66,8 @@ class BusRideTracker(val ride: BusRide, var alertStopsBefore: Int = 2) {
             nearest(fix, firstIdx, lastIdx - 1)?.let { if (best == null || it.second < best!!.second) best = it }
         }
         val b = best
+        val d = b?.second ?: 999.0
+        distEma = if (distEma == 0.0) d else distEma * 0.7 + d * 0.3
         if (b == null || b.second > threshold(b.first.toInt()) + acc * 1.5) {
             offCount++
             offRoute = offCount >= 3

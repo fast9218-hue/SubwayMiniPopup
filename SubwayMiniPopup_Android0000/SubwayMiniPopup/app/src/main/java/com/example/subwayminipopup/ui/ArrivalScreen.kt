@@ -95,7 +95,7 @@ fun ArrivalScreen(pad: PaddingValues, requested: String?, onRequestHandled: () -
     var key by remember { mutableStateOf(prefs.arrivalApiKey) }
     val destination = remember { prefs.destination }
     val favorites = remember { prefs.favorites }
-    val live = LiveStore.state
+    val live = LiveStore.state?.takeIf { !it.isBus }
 
     var myPos by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     LaunchedEffect(Unit) {
@@ -119,7 +119,7 @@ fun ArrivalScreen(pad: PaddingValues, requested: String?, onRequestHandled: () -
     // 목적지가 있으면: 이 역에서 탈 노선과 방면(다음 역)을 표시
     val myRoute: Map<String, String> = remember(group?.name, destination) {
         val from = group?.stations?.firstOrNull()
-        val p = if (from != null && destination != null) pathFinder.plan(from, destination) else null
+        val p = if (from != null && destination != null) pathFinder.plan(from, destination, via = prefs.routeVia(destination)) else null
         val seg = p?.segments?.firstOrNull()
         if (seg != null && seg.stations.size >= 2 && seg.from.cleanName == group?.name) {
             mapOf(seg.shortLine to normName(seg.stations[1].cleanName))

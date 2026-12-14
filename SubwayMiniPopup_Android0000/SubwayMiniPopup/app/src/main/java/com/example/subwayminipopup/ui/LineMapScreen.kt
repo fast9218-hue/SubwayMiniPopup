@@ -93,12 +93,13 @@ fun LineMapScreen(
     val repo = remember { StationLoader.get(ctx) }
     val prefs = remember { AppPrefs(ctx) }
     val destination = remember { prefs.destination }
-    val live = LiveStore.state
+    // 버스 타는 중이면 지하철 노선도에서는 무시 (버스 번호를 호선으로 착각하면 안 됨)
+    val live = LiveStore.state?.takeIf { !it.isBus }
     val liveStation = live?.currentStation
 
     val startFamily = remember {
-        liveStation?.shortLine
-            ?: destination?.let { repo.group(it)?.stations?.firstOrNull()?.shortLine }
+        (liveStation?.shortLine ?: destination?.let { repo.group(it)?.stations?.firstOrNull()?.shortLine })
+            ?.takeIf { f -> repo.families.any { it.key == f } }
             ?: repo.families.first().key
     }
     var family by rememberSaveable { mutableStateOf(startFamily) }
@@ -123,7 +124,7 @@ fun LineMapScreen(
     }
     val fallbackPlan: RoutePlan? = remember(myPos, dest) {
         val o = myPos?.let { (lat, lng) -> repo.nearest(lat, lng, null, 1).firstOrNull()?.first }
-        if (o != null && dest != null) SubwayPathFinder(repo).plan(o, dest, prefs.routeMode) else null
+        if (o != null && dest != null) SubwayPathFinder(repo).plan(o, dest, prefs.routeMode, prefs.routeVia(dest)) else null
     }
     val plan: RoutePlan? = live?.route ?: fallbackPlan
 

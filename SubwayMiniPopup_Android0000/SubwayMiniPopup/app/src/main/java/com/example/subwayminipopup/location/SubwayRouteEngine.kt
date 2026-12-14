@@ -55,6 +55,18 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         return recompute(nowMs)
     }
 
+    /** 목적지별로 '이 길로 고정'한 환승역 (없으면 null → 고르는 방식대로) */
+    var viaFor: (String) -> List<String>? = { null }
+
+    private fun planTo(from: Station, dest: String) = pathFinder.plan(from, dest, routeMode, viaFor(dest))
+
+    /** 고정한 길이 바뀌었을 때 다시 계산 */
+    fun refreshRoute(nowMs: Long): SubwayRouteState? {
+        resetDestinationTracking()
+        if (directionSource == DirectionSource.ROUTE_GUESS) resetDirection()
+        return recompute(nowMs)
+    }
+
     /** 잠금 호선이 자동으로 바뀌었을 때 (null = 자동 감지로 풀림) */
     var onLockChanged: ((String?) -> Unit)? = null
 
@@ -464,7 +476,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
 
         val dest = destinationName
         if (dest != null) {
-            plan = pathFinder.plan(current, dest, routeMode)
+            plan = planTo(current, dest)
             // 추천 경로가 '되돌아가라'인데, 지금 방향 그대로 가도 크게 손해가 아니면 그 길로 다시 안내
             if (plan != null && !estimated && next != null) {
                 followCurrentDirection(current, next, dest, plan)?.let { plan = it }
@@ -702,7 +714,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         if (first.line != current.line) return null
         val routeDir = repo.directionAlong(first.stations[0], first.stations[1])
         if (routeDir == 0 || routeDir == direction) return null // 이미 지금 방향이 추천 경로
-        val fromNext = pathFinder.plan(next, dest, routeMode) ?: return null
+        val fromNext = planTo(next, dest) ?: return null
         val fs = fromNext.segments.firstOrNull()
         // 다음 역에서 다시 되돌아오는 경로면 의미 없음
         if (fs != null && fs.line == current.line && fs.stations.getOrNull(1)?.id == current.id) return null
@@ -745,7 +757,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
 
     private fun guessDirectionFromRoute(current: Station) {
         val dest = destinationName ?: return
-        val p = pathFinder.plan(current, dest, routeMode) ?: return
+        val p = planTo(current, dest) ?: return
         if (p.startsWithTransfer) return
         val seg = p.segments.firstOrNull() ?: return
         if (seg.line != current.line) return
@@ -913,7 +925,7 @@ class SubwayRouteEngine(private val repo: StationRepository) {
         val before = stationAtOffset(cur, dir, offset - 1).takeIf { it.id != target.id }
         val after = stationAtOffset(cur, dir, offset + 1).takeIf { it.id != target.id }
         val dest = destinationName
-        val fromHere = dest?.let { pathFinder.plan(target, it, routeMode) }
+        val fromHere = dest?.let { planTo(target, it) }
         val sign = if (offset > 0) "+" else ""
         val extra = fromHere?.let { p ->
             if (p.isArrived) " · 목적지" else " · 여기서 ${dest}까지 ${p.totalStops}역"

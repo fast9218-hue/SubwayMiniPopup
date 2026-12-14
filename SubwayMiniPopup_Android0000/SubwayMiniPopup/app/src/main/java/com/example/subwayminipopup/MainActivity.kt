@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.example.subwayminipopup.bus.BusRide
 import com.example.subwayminipopup.data.AppPrefs
+import com.example.subwayminipopup.data.CrashLog
 import com.example.subwayminipopup.data.Commute
 import com.example.subwayminipopup.service.Notifier
 import com.example.subwayminipopup.service.SubwayOverlayService
@@ -36,12 +37,15 @@ class MainActivity : ComponentActivity() {
         const val ACTION_QUICK_WORK = "com.example.subwayminipopup.action.QUICK_WORK"
         const val ACTION_QUICK_HOME = "com.example.subwayminipopup.action.QUICK_HOME"
         const val ACTION_QUICK_COMMUTE = "com.example.subwayminipopup.action.QUICK_COMMUTE"
+        /** 휴대폰이 멈춘 전광판 다시 켜기 (버스 타던 중이면 버스로) */
+        const val ACTION_QUICK_RESUME = "com.example.subwayminipopup.action.QUICK_RESUME"
     }
 
     private var pendingAction: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         val prefs = AppPrefs(this)
         applySystemBars(prefs.themeMode == AppPrefs.THEME_LIGHT)
         if (savedInstanceState == null) pendingAction = intent?.action
@@ -115,6 +119,24 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this, "위치 권한을 먼저 허용해 주세요", Toast.LENGTH_LONG).show()
                 }
             }
+            ACTION_QUICK_RESUME -> {
+                Notifier.cancelBoarding(this)
+                getSystemService(android.app.NotificationManager::class.java)?.cancel(Notifier.ID_RESTART)
+                val prefs = AppPrefs(this)
+                val ride = BusRide.fromJsonString(prefs.busRide)
+                val ok = if (prefs.activeTrip != null && SubwayOverlayService.hasLocationPermission(this)) {
+                    // 내가 정한 길 안내 중이었으면 하던 구간부터 이어서
+                    SubwayOverlayService.send(this, SubwayOverlayService.ACTION_START_TRIP)
+                    Toast.makeText(this, "길 안내를 다시 켰어요", Toast.LENGTH_SHORT).show()
+                    true
+                } else if (ride != null) startBusRide(this, prefs, ride)
+                else if (SubwayOverlayService.hasLocationPermission(this)) {
+                    SubwayOverlayService.send(this, SubwayOverlayService.ACTION_START)
+                    Toast.makeText(this, "전광판을 다시 켰어요", Toast.LENGTH_SHORT).show()
+                    true
+                } else false
+                if (ok && Settings.canDrawOverlays(this)) moveTaskToBack(true)
+            }
             ACTION_QUICK_STOP -> {
                 SubwayOverlayService.send(this, SubwayOverlayService.ACTION_STOP)
                 Toast.makeText(this, "전광판을 껐어요", Toast.LENGTH_SHORT).show()
@@ -133,6 +155,13 @@ class MainActivity : ComponentActivity() {
             ACTION_QUICK_WORK -> Commute.Target.WORK
             ACTION_QUICK_HOME -> Commute.Target.HOME
             else -> Commute.byTime(System.currentTimeMillis())
+        }
+        // 내가 정한 길(버스·지하철 이어서)을 출퇴근으로 정해 두었으면 그 길로
+        val myTrip = com.example.subwayminipopup.ui.TripStore.commute(prefs, target == Commute.Target.WORK)
+        if (myTrip != null) {
+            Notifier.cancelBoarding(this)
+            if (com.example.subwayminipopup.ui.startMyTrip(this, prefs, myTrip) && Settings.canDrawOverlays(this)) moveTaskToBack(true)
+            return
         }
         // 버스로 출퇴근을 저장해 두었으면 버스 안내로
         val busRide = BusRide.fromJsonString(if (target == Commute.Target.WORK) prefs.busCommuteWork else prefs.busCommuteHome)

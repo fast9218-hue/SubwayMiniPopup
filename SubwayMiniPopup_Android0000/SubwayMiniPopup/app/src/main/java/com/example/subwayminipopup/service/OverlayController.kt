@@ -122,7 +122,7 @@ class OverlayController(
         btnTts = button("🔇", "음성 안내 켜기/끄기") { listener.onToggleTts() }
         btnReverse = button("⇄", "진행 방향 바꾸기") { listener.onReverse() }
         btnCollapse = button("—", "접기/펼치기") { setCollapsed(!collapsed) }
-        btnClose = button("✕", "전광판 끄기") { listener.onClose() }
+        btnClose = button("✕", "전광판 닫기 (안내는 계속)") { listener.onClose() }
         header.addView(tvBadge)
         header.addView(tvDot, lp(marginStart = 8))
         header.addView(tvDirection, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -231,6 +231,9 @@ class OverlayController(
         root?.let { runCatching { wm.removeView(it) } }
         root = null
     }
+
+    /** 화면에 실제로 붙어 있는지 (휴대폰이 팝업 창을 떼어 버린 경우 false) */
+    val isAttached: Boolean get() = root?.isAttachedToWindow == true
 
     fun setVisible(visible: Boolean) {
         val r = root ?: return

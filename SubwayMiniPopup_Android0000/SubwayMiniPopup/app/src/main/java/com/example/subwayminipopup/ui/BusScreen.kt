@@ -71,6 +71,8 @@ import com.example.subwayminipopup.bus.BusGeo
 import com.example.subwayminipopup.bus.BusRide
 import com.example.subwayminipopup.bus.BusRoute
 import com.example.subwayminipopup.bus.BusStop
+import com.example.subwayminipopup.bus.MyTrip
+import com.example.subwayminipopup.bus.TripLeg
 import com.example.subwayminipopup.data.AppPrefs
 import com.example.subwayminipopup.service.LiveStore
 import com.example.subwayminipopup.service.SubwayOverlayService
@@ -82,7 +84,22 @@ import kotlinx.coroutines.launch
 private sealed interface BusPage {
     data object Home : BusPage
     data class Stop(val stop: BusStop) : BusPage
-    data class Route(val route: BusRoute, val boardKey: String? = null, val boardName: String? = null) : BusPage
+    data class Route(
+        val route: BusRoute,
+        val boardKey: String? = null,
+        val boardName: String? = null,
+        /** 내 길 만들기에서 버스 구간 고르는 중이면: 넣을 구간 번호 (null = 새 구간) */
+        val pickLeg: Int? = null,
+        val picking: Boolean = false,
+        val boardRef: BusStop? = null,
+        val alightRef: BusStop? = null,
+    ) : BusPage
+    /** 내 길 만들기·고치기 */
+    data object TripEdit : BusPage
+    /** 내 길: 버스 노선 찾기 (legIndex = 같은 구간에 다른 버스 넣기, null = 새 구간) */
+    data class TripBus(val legIndex: Int?) : BusPage
+    /** 내 길: 지하철 구간 (legIndex = 고치기, null = 새 구간) */
+    data class TripSubway(val legIndex: Int?) : BusPage
 }
 
 /** 노선 정류장은 한 번 받으면 앱이 켜져 있는 동안 기억 (조회 횟수 아끼기) */
@@ -106,7 +123,19 @@ fun BusScreen(pad: PaddingValues) {
         prefs.busFavorites = BusFavorite.listToJson(favorites)
     }
 
-    BackHandler(enabled = page != BusPage.Home) { page = BusPage.Home }
+    // 만들고 있는 내 길 (다른 화면에 갔다 와도 남아 있게)
+    var draft by remember { mutableStateOf<MyTrip?>(null) }
+    var tripsTick by remember { mutableIntStateOf(0) }
+
+    fun back() {
+        page = when (val p = page) {
+            is BusPage.Route -> if (p.picking) BusPage.TripBus(p.pickLeg) else BusPage.Home
+            is BusPage.TripBus, is BusPage.TripSubway -> BusPage.TripEdit
+            else -> BusPage.Home
+        }
+    }
+
+    BackHandler(enabled = page != BusPage.Home) { back() }
 
     when (val p = page) {
         BusPage.Home -> BusHome(
@@ -114,7 +143,53 @@ fun BusScreen(pad: PaddingValues) {
             onKey = { k -> prefs.busApiKey = k; key = k },
             onOpenStop = { page = BusPage.Stop(it) },
             onOpenRoute = { page = BusPage.Route(it) },
+            tripsTick = tripsTick,
+            onNewTrip = {
+                draft = MyTrip("t" + System.currentTimeMillis(), "", emptyList())
+                page = BusPage.TripEdit
+            },
+            onEditTrip = { t -> draft = t; page = BusPage.TripEdit },
         )
+        BusPage.TripEdit -> draft?.let { d ->
+            TripEditPage(
+                pad = pad, trip = d, keySet = key.isNotBlank(),
+                onChange = { draft = it },
+                onAddBus = { leg -> page = BusPage.TripBus(leg) },
+                onSubway = { leg -> page = BusPage.TripSubway(leg) },
+                onSaved = { draft = null; tripsTick++; page = BusPage.Home },
+                onBack = { draft = null; page = BusPage.Home },
+            )
+        }
+        is BusPage.TripBus -> TripBusSearchPage(
+            pad = pad, api = api,
+            title = if (p.legIndex == null) "🚌 버스 구간 넣기" else "🚌 같은 구간에 다른 버스 넣기",
+            hint = (p.legIndex?.let { draft?.legs?.getOrNull(it) } as? TripLeg.Bus)?.let { "${it.boardName} → ${it.alightName} 사이를 가는 버스 번호를 찾으세요" }
+                ?: "타는 버스 번호를 찾으세요 (예: 15)",
+            onBack = { page = BusPage.TripEdit },
+            onPick = { route ->
+                val leg = p.legIndex?.let { draft?.legs?.getOrNull(it) } as? TripLeg.Bus
+                val prev = draft?.legs?.getOrNull((p.legIndex ?: draft?.legs?.size ?: 0) - 1) as? TripLeg.Subway
+                page = BusPage.Route(
+                    route, boardName = if (leg == null) prev?.to?.let { it + "역" } else null,
+                    pickLeg = p.legIndex, picking = true,
+                    boardRef = leg?.rides?.first()?.board, alightRef = leg?.rides?.first()?.alight,
+                )
+            },
+        )
+        is BusPage.TripSubway -> draft?.let { d ->
+            val legs = d.legs
+            val cur = p.legIndex?.let { legs.getOrNull(it) } as? TripLeg.Subway
+            // 바로 앞 버스 구간에서 내린 곳 이름으로 출발역 짐작 (예: "제물포역" → 제물포)
+            val before = legs.getOrNull((p.legIndex ?: legs.size) - 1) as? TripLeg.Bus
+            TripSubwayPage(
+                pad = pad, initial = cur, suggestedFrom = before?.alightName,
+                onBack = { page = BusPage.TripEdit },
+                onDone = { leg ->
+                    draft = d.copy(legs = if (p.legIndex == null) legs + leg else legs.toMutableList().also { it[p.legIndex] = leg })
+                    page = BusPage.TripEdit
+                },
+            )
+        }
         is BusPage.Stop -> BusStopPage(
             pad = pad, api = api, stop = p.stop,
             favorite = favorites.any { it.key == BusFavorite(stop = p.stop).key },
@@ -129,8 +204,24 @@ fun BusScreen(pad: PaddingValues) {
             pad = pad, api = api, route = p.route, boardKey = p.boardKey, boardName = p.boardName,
             favorite = favorites.any { it.key == BusFavorite(route = p.route).key },
             onToggleFavorite = { toggleFavorite(BusFavorite(route = p.route)) },
-            onBack = { page = BusPage.Home },
+            onBack = { back() },
             onStarted = { page = BusPage.Home },
+            boardRef = p.boardRef, alightRef = p.alightRef,
+            onPicked = if (!p.picking) null else ({ r: BusRide ->
+                val d = draft
+                if (d != null) {
+                    val legs = d.legs.toMutableList()
+                    val i = p.pickLeg
+                    val old = i?.let { legs.getOrNull(it) } as? TripLeg.Bus
+                    if (i != null && old != null) {
+                        legs[i] = TripLeg.Bus(old.rides.filterNot { it.route.key == r.route.key } + r)
+                    } else {
+                        legs += TripLeg.Bus(listOf(r))
+                    }
+                    draft = d.copy(legs = legs)
+                }
+                page = BusPage.TripEdit
+            }),
         )
     }
 }
@@ -146,6 +237,9 @@ private fun BusHome(
     onKey: (String) -> Unit,
     onOpenStop: (BusStop) -> Unit,
     onOpenRoute: (BusRoute) -> Unit,
+    tripsTick: Int,
+    onNewTrip: () -> Unit,
+    onEditTrip: (MyTrip) -> Unit,
 ) {
     val ctx = LocalContext.current
     val prefs = remember { AppPrefs(ctx) }
@@ -223,8 +317,14 @@ private fun BusHome(
             }
         }
 
+        // 내가 정한 길 안내 중
+        if (LiveStore.tripName != null) item { ActiveTripCard() }
+
         // 타고 가는 중
-        if (live?.isBus == true) item { RidingCard(live.shortLine, live.lineColorHex, live.currentStation?.name, live.destinationName, live.remainingStops, live.busWaiting) }
+        if (live?.isBus == true && LiveStore.tripName == null) item { RidingCard(live.shortLine, live.lineColorHex, live.currentStation?.name, live.destinationName, live.remainingStops, live.busWaiting) }
+
+        // 내가 정한 길 (버스·지하철 이어서)
+        item { TripListCard(tick = tripsTick, onNew = onNewTrip, onEdit = onEditTrip) }
 
         if (!keySet || showKey) item {
             KeyCard(prefs.busApiKey, keySet, onSave = { k -> onKey(k); showKey = false }, onClose = if (keySet) ({ showKey = false }) else null)
@@ -567,6 +667,11 @@ private fun BusRoutePage(
     onToggleFavorite: () -> Unit,
     onBack: () -> Unit,
     onStarted: () -> Unit,
+    /** 같은 구간 다른 버스: 이 정류장들과 같은(이름 같거나 300m 안) 곳을 미리 골라 둠 */
+    boardRef: BusStop? = null,
+    alightRef: BusStop? = null,
+    /** 내 길 만들기에서 왔으면: 안내 시작 대신 '이 구간으로 넣기' */
+    onPicked: ((BusRide) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val prefs = remember { AppPrefs(ctx) }
@@ -595,8 +700,22 @@ private fun BusRoutePage(
     }
     LaunchedEffect(list, nearest) {
         if (list == null || board != null) return@LaunchedEffect
+        // 같은 구간 다른 버스: 앞 버스의 탈 곳·내릴 곳과 같은 곳 찾기
+        fun near(ref: BusStop, from: Int): Int? = (from until list.size)
+            .filter { list[it].name == ref.name || BusGeo.meters(list[it].lat, list[it].lng, ref.lat, ref.lng) < 300 }
+            .minByOrNull { BusGeo.meters(list[it].lat, list[it].lng, ref.lat, ref.lng) }
+        if (boardRef != null) {
+            val b = near(boardRef, 0)
+            if (b != null) {
+                board = b
+                alight = alightRef?.let { near(it, b + 1) }
+                listState.scrollToItem((b + 2).coerceAtLeast(0))
+                return@LaunchedEffect
+            }
+        }
         val fromStop = list.indexOfFirst { it.id == boardKey }.takeIf { it >= 0 }
             ?: boardName?.let { n -> list.indexOfFirst { it.name == n }.takeIf { it >= 0 } }
+            ?: boardName?.let { n -> list.indexOfFirst { it.name.startsWith(n) }.takeIf { it >= 0 } }
         val pick = fromStop ?: nearest
         if (pick != null) {
             board = pick
@@ -634,6 +753,7 @@ private fun BusRoutePage(
                     list == null -> "정류장을 불러오는 중…"
                     board == null -> "① 탈 정류장을 누르세요"
                     alight == null -> "② 내릴 정류장을 누르세요 (탈 곳 아래쪽)"
+                    onPicked != null -> "③ 아래 '이 구간으로 넣기'를 누르세요 · 다른 곳을 누르면 다시 골라요"
                     else -> "③ 아래 '안내 시작'을 누르세요 · 다른 곳을 누르면 다시 골라요"
                 }
                 Text(
@@ -665,7 +785,15 @@ private fun BusRoutePage(
                             b == null -> board = i
                             i > b && alight != i -> alight = i
                             i == b -> { board = null; alight = null }
-                            else -> { board = i; alight = null }
+                            else -> {
+                                // 탈 곳보다 위를 눌렀으면: 길 건너편(반대 방향) 같은 정류장에서 타려는 것일 수 있음
+                                // → 누른 곳보다 앞에 있는 '탈 곳과 같은 이름이거나 300m 안' 정류장을 탈 곳으로
+                                val from = l[b]
+                                val alt = (0 until i).lastOrNull { j ->
+                                    l[j].name == from.name || BusGeo.meters(l[j].lat, l[j].lng, from.lat, from.lng) < 300
+                                }
+                                if (alt != null) { board = alt; alight = i } else { board = i; alight = null }
+                            }
                         }
                     }
                 }
@@ -690,6 +818,9 @@ private fun BusRoutePage(
                     "${r.board.name} → ${r.alight.name} · ${r.stopCount}정거장",
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = SubwayPalette.Text,
                 )
+                if (onPicked != null) {
+                    BigButton("✔ 이 구간으로 넣기", SubwayPalette.Green, Modifier.fillMaxWidth()) { onPicked(r) }
+                } else {
                 BigButton("▶ 안내 시작", SubwayPalette.Blue, Modifier.fillMaxWidth()) {
                     if (startBusRide(ctx, prefs, r)) onStarted()
                 }
@@ -704,6 +835,7 @@ private fun BusRoutePage(
                         CommuteWidget.refresh(ctx)
                         Toast.makeText(ctx, "퇴근 단추를 누르면 ${r.route.name}번 안내가 켜져요", Toast.LENGTH_LONG).show()
                     }
+                }
                 }
             }
         }
@@ -822,7 +954,7 @@ fun BusBadge(name: String, colorHex: String, size: Dp = 28.dp) {
 }
 
 @Composable
-private fun RouteRow(r: BusRoute, onClick: () -> Unit) {
+internal fun RouteRow(r: BusRoute, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -871,7 +1003,7 @@ private fun StopRow(s: BusStop, onClick: () -> Unit) {
 }
 
 @Composable
-private fun GroupTitle(text: String) {
+internal fun GroupTitle(text: String) {
     Text(
         text, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold, color = SubwayPalette.Text,
         modifier = Modifier.padding(top = 6.dp, start = 4.dp),
@@ -879,7 +1011,7 @@ private fun GroupTitle(text: String) {
 }
 
 @Composable
-private fun ErrorBox(errors: List<String>) {
+internal fun ErrorBox(errors: List<String>) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(SubwayPalette.Amber.copy(alpha = 0.12f)).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -889,7 +1021,7 @@ private fun ErrorBox(errors: List<String>) {
 }
 
 @Composable
-private fun BackBar(onBack: () -> Unit) {
+internal fun BackBar(onBack: () -> Unit) {
     Text(
         "‹ 뒤로",
         style = MaterialTheme.typography.titleLarge, color = SubwayPalette.SkyText,
@@ -906,7 +1038,7 @@ private fun StarButton(on: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BigButton(
+internal fun BigButton(
     label: String,
     color: Color,
     modifier: Modifier = Modifier,
@@ -928,7 +1060,7 @@ private fun BigButton(
 }
 
 @Composable
-private fun busFieldColors() = OutlinedTextFieldDefaults.colors(
+internal fun busFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = SubwayPalette.CardHigh,
     unfocusedContainerColor = SubwayPalette.CardHigh,
     focusedBorderColor = SubwayPalette.Blue,

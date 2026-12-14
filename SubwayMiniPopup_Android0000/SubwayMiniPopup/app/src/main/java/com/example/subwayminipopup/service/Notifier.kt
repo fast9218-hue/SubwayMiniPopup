@@ -29,6 +29,7 @@ object Notifier {
     const val ID_LIVE = 1001
     const val ID_ALERT = 1002
     const val ID_BOARDING = 1003
+    const val ID_RESTART = 1004
 
     fun ensureChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
@@ -117,7 +118,10 @@ object Notifier {
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n").ifEmpty { text }))
-            .setSubText(if (simulating) "모의 주행" else if (screenLocked) "잠금화면 모드" else "실시간")
+            .setSubText(
+                if (simulating) "모의 주행" else if (LiveStore.popupClosed) "전광판 닫힘 · 안내 중"
+                else if (screenLocked) "잠금화면 모드" else "실시간",
+            )
             .setColor(color)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -127,7 +131,7 @@ object Notifier {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openAppIntent(ctx))
-            .addAction(0, "팝업 보이기", serviceIntent(ctx, SubwayOverlayService.ACTION_SHOW_POPUP, 13))
+            .addAction(0, "전광판 보이기", serviceIntent(ctx, SubwayOverlayService.ACTION_SHOW_POPUP, 13))
             .addAction(0, "⇄ 방향", serviceIntent(ctx, SubwayOverlayService.ACTION_REVERSE, 11))
             .addAction(0, "종료", serviceIntent(ctx, SubwayOverlayService.ACTION_STOP, 12))
         if (s != null && next != null && !s.isPreviewMode) b.setProgress(100, s.progressPercent.coerceIn(1, 99), false)
@@ -180,6 +184,33 @@ object Notifier {
             .build()
         try {
             nm.notify(ID_BOARDING, n)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    /** 휴대폰이 앱을 멈춰서 전광판이 꺼졌을 때: 눌러서 다시 켜기 */
+    fun postRestartPrompt(ctx: Context) {
+        ensureChannels(ctx)
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        val open = openAppIntent(ctx, MainActivity.ACTION_QUICK_RESUME, 32)
+        val n = NotificationCompat.Builder(ctx, CH_BOARDING)
+            .setSmallIcon(R.drawable.ic_stat_subway)
+            .setContentTitle("전광판이 꺼졌어요")
+            .setContentText("휴대폰이 앱을 잠시 멈췄어요 · 눌러서 다시 켜기")
+            .setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    "휴대폰이 배터리를 아끼려고 앱을 멈췄어요. 눌러서 다시 켜세요.\n" +
+                        "자주 꺼지면 앱 첫 화면의 '저절로 꺼지지 않게' 안내를 따라 해 주세요."
+                )
+            )
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setTimeoutAfter(30 * 60_000L)
+            .setContentIntent(open)
+            .addAction(0, "다시 켜기", open)
+            .build()
+        try {
+            nm.notify(ID_RESTART, n)
         } catch (_: SecurityException) {
         }
     }

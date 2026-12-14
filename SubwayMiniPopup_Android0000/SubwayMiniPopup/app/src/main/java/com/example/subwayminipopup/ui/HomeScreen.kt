@@ -45,6 +45,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -71,6 +74,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.subwayminipopup.data.AppPrefs
+import com.example.subwayminipopup.data.CrashLog
 import com.example.subwayminipopup.data.RouteMode
 import com.example.subwayminipopup.data.RouteOption
 import com.example.subwayminipopup.data.RoutePlan
@@ -165,6 +169,7 @@ fun HomeScreen(
 
     // ── 권한
     var perms by remember { mutableStateOf(PermState.read(ctx)) }
+    var crash by remember { mutableStateOf(CrashLog.last(ctx)) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val p = PermState.read(ctx)
         perms = p
@@ -229,8 +234,10 @@ fun HomeScreen(
 
     // ── 경로 미리보기 출발역: 운행 중이면 현재역, 아니면 현재 위치에서 가장 가까운 역
     val live = LiveStore.state
+    // 지하철 경로 계산에는 지하철 안내 상태만 (버스 정류장을 역으로 착각하지 않게)
+    val subwayLive = live?.takeIf { !it.isBus }
     // 위젯·바로가기로 목적지가 바뀌었으면 화면에도
-    val liveDest = live?.destinationName
+    val liveDest = subwayLive?.destinationName
     LaunchedEffect(liveDest) {
         if (liveDest != null && liveDest != destination) {
             destination = liveDest
@@ -244,14 +251,19 @@ fun HomeScreen(
         if (perms.location && myPos == null) fetchLocation(ctx) { lat, lng -> myPos = lat to lng }
     }
     val lockKey = selectedLine.takeIf { it != AppPrefs.AUTO }
-    val origin: Pair<Station, Double>? = live?.currentStation?.let { it to live.distanceMeters.toDouble() }
+    val origin: Pair<Station, Double>? = subwayLive?.currentStation?.let { it to subwayLive.distanceMeters.toDouble() }
         ?: myPos?.let { (lat, lng) -> repo.nearest(lat, lng, lockKey, 1).firstOrNull() }
     val routeOptions: List<RouteOption> = remember(origin?.first?.id, destination) {
         val o = origin?.first
         val d = destination
         if (o != null && d != null) pathFinder.options(o, d) else emptyList()
     }
-    val plan: RoutePlan? = (routeOptions.firstOrNull { routeMode in it.modes } ?: routeOptions.firstOrNull())?.plan
+    // '이 길로 고정'한 환승역 (목적지마다 따로 저장)
+    var routeVia by remember(destination) { mutableStateOf(prefs.routeVia(destination)) }
+    val plan: RoutePlan? = routeVia?.let { v ->
+        routeOptions.firstOrNull { it.via == v }?.plan
+            ?: origin?.first?.let { o -> destination?.let { d -> pathFinder.plan(o, d, routeMode, v) } }
+    } ?: (routeOptions.firstOrNull { routeMode in it.modes } ?: routeOptions.firstOrNull())?.plan
     val minuteKey = clock / 30_000
     val lastTrain: LastTrainInfo? = remember(plan, minuteKey) { plan?.let { LastTrainPlanner.compute(it, repo, System.currentTimeMillis()) } }
     val destQuickExit: QuickExit? = remember(plan) {
@@ -310,6 +322,11 @@ fun HomeScreen(
 
     /** 출근(true)·퇴근(false): 목적지 정하고 바로 켜기 */
     fun goCommute(toWork: Boolean) {
+        // 내가 정한 길(버스·지하철 이어서)을 출퇴근으로 정했으면 그 길로
+        TripStore.commute(prefs, toWork)?.let { t ->
+            startMyTrip(ctx, prefs, t)
+            return
+        }
         // 버스 탭에서 버스 출퇴근을 저장했으면 그 버스로
         com.example.subwayminipopup.bus.BusRide.fromJsonString(if (toWork) prefs.busCommuteWork else prefs.busCommuteHome)?.let { r ->
             startBusRide(ctx, prefs, r)
@@ -324,12 +341,23 @@ fun HomeScreen(
         startBoard(false)
     }
 
-    fun chooseRouteMode(mode: RouteMode) {
-        routeMode = mode
-        prefs.routeMode = mode
+    /** 경로 후보를 누르면 그 길(환승역)로 고정 */
+    fun pinRoute(opt: RouteOption) {
+        val d = destination ?: return
+        prefs.setRouteVia(d, opt.via)
+        routeVia = opt.via
         SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_ROUTE_MODE)
-        toast("‘${mode.label}’로 안내할게요.")
+        toast("📌 ${viaLabel(opt.via)} 길로 고정했어요.")
     }
+
+    fun unpinRoute() {
+        val d = destination ?: return
+        prefs.setRouteVia(d, null)
+        routeVia = null
+        SubwayOverlayService.send(ctx, SubwayOverlayService.ACTION_SET_ROUTE_MODE)
+        toast("고정을 풀었어요. ‘${routeMode.label}’로 안내할게요.")
+    }
+
 
     fun showPopup() {
         if (perms.overlay) {
@@ -370,8 +398,14 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 item { Header(running, simulating) }
+                crash?.let { c ->
+                    item { CrashCard(c, onClear = { CrashLog.clear(ctx); crash = null }) }
+                }
                 if (!perms.coreReady) {
                     item { PermissionsCard(perms, ::requestCore, ctx) }
+                }
+                if (perms.coreReady && !perms.battery) {
+                    item { KeepAliveCard(ctx) }
                 }
                 item {
                     if (running) {
@@ -416,11 +450,14 @@ fun HomeScreen(
                         )
                     }
                 }
+                if (LiveStore.tripName != null) item { ActiveTripCard() }
                 item {
                     CommuteCard(
                         home = homeStation, work = workStation,
-                        busHome = com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteHome)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
-                        busWork = com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteWork)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
+                        busHome = TripStore.commute(prefs, false)?.let { "🧭 ${it.name}" }
+                            ?: com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteHome)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
+                        busWork = TripStore.commute(prefs, true)?.let { "🧭 ${it.name}" }
+                            ?: com.example.subwayminipopup.bus.BusRide.fromJsonString(prefs.busCommuteWork)?.let { "🚌${it.route.name} ${it.alight.name}까지" },
                         onGo = ::goCommute,
                         onSet = { pickCommute = it },
                     )
@@ -429,7 +466,8 @@ fun HomeScreen(
                     item {
                         RouteCard(
                             repo = repo, destination = dest, plan = plan, origin = origin,
-                            routeOptions = routeOptions, routeMode = routeMode, onRouteMode = ::chooseRouteMode,
+                            routeOptions = routeOptions, routeMode = routeMode,
+                            routeVia = routeVia, onPin = ::pinRoute, onUnpin = ::unpinRoute,
                             isFavorite = dest in favorites,
                             onToggleFav = {
                                 val added = prefs.toggleFavorite(dest)
@@ -742,6 +780,13 @@ private fun LiveCard(
                 )
             }
             extra()
+            if (LiveStore.popupClosed) {
+                Text(
+                    "📺 전광판은 닫아 두었어요. 안내(소리·진동·알림)는 계속돼요. ‘📌 팝업’을 누르면 다시 떠요.",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SubwayPalette.SkyText,
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionTile("⇄ 방향", Modifier.weight(1f), onClick = onReverse)
                 ActionTile("📌 팝업", Modifier.weight(1f), onClick = onShowPopup)
@@ -789,7 +834,9 @@ private fun RouteCard(
     origin: Pair<Station, Double>?,
     routeOptions: List<RouteOption>,
     routeMode: RouteMode,
-    onRouteMode: (RouteMode) -> Unit,
+    routeVia: List<String>?,
+    onPin: (RouteOption) -> Unit,
+    onUnpin: () -> Unit,
     isFavorite: Boolean,
     onToggleFav: () -> Unit,
     onClear: () -> Unit,
@@ -822,9 +869,35 @@ private fun RouteCard(
                     style = MaterialTheme.typography.bodyLarge,
                     color = SubwayPalette.SubText,
                 )
+                if (routeVia != null) {
+                    // 고정한 길 + 풀기
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(SubwayPalette.Amber.copy(alpha = 0.14f))
+                            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "📌 ${viaLabel(routeVia)} 길로 고정",
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                            color = SubwayPalette.Text, modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onUnpin) {
+                            Text("고정 풀기", style = MaterialTheme.typography.titleSmall, color = SubwayPalette.SkyText)
+                        }
+                    }
+                } else if (routeOptions.size > 1) {
+                    Text(
+                        "갈 수 있는 길이 ${routeOptions.size}가지예요. 누르면 그 길로 고정돼요.",
+                        style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText,
+                    )
+                }
                 if (routeOptions.size > 1) {
                     routeOptions.forEach { opt ->
-                        RouteOptionCard(opt, selected = routeMode in opt.modes) { onRouteMode(opt.mode) }
+                        val selected = if (routeVia != null) opt.via == routeVia else routeMode in opt.modes
+                        RouteOptionCard(opt, selected = selected, pinned = routeVia != null && opt.via == routeVia) { onPin(opt) }
                     }
                 }
                 Spacer(Modifier.height(2.dp))
@@ -973,7 +1046,7 @@ private fun modeColor(m: RouteMode): Color = when (m) {
 
 /** 경로 후보 카드: 방식 · 시간 · 타는 노선 · 환승역 */
 @Composable
-private fun RouteOptionCard(opt: RouteOption, selected: Boolean, onClick: () -> Unit) {
+private fun RouteOptionCard(opt: RouteOption, selected: Boolean, pinned: Boolean = false, onClick: () -> Unit) {
     val p = opt.plan
     Column(
         Modifier
@@ -991,6 +1064,18 @@ private fun RouteOptionCard(opt: RouteOption, selected: Boolean, onClick: () -> 
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (pinned || opt.modes.isEmpty()) {
+                    val c = if (pinned) SubwayPalette.Amber else SubwayPalette.SubText
+                    Text(
+                        if (pinned) "📌 고정한 길" else "🛤️ 다른 길",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(c.copy(alpha = 0.14f))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
                 opt.modes.forEach { m ->
                     val c = modeColor(m)
                     Text(
@@ -1037,6 +1122,10 @@ private fun RouteOptionCard(opt: RouteOption, selected: Boolean, onClick: () -> 
         Text("$via · ${p.totalStops}역", style = MaterialTheme.typography.bodyMedium, color = SubwayPalette.SubText)
     }
 }
+
+/** 고정한 길 이름: "시청 환승", "신도림 → 사당 환승", "갈아타지 않는" */
+private fun viaLabel(via: List<String>): String =
+    if (via.isEmpty()) "갈아타지 않는" else via.joinToString(" → ") + " 환승"
 
 /** 목적지 고르기: 검색 + 즐겨찾기 + 최근 */
 @Composable
@@ -1260,6 +1349,76 @@ private fun PermissionsCard(perms: PermState, requestCore: () -> Unit, ctx: Cont
             }.isSuccess
             if (!ok) runCatching {
                 ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+}
+
+/** 전광판이 저절로 꺼지지 않게: 배터리 제한 풀기 안내 */
+@Composable
+private fun KeepAliveCard(ctx: Context) {
+    SectionCard("📵 전광판이 저절로 꺼지나요?", accent = SubwayPalette.Amber) {
+        Text(
+            "휴대폰이 배터리를 아끼려고 앱을 멈추면 전광판이 사라져요. 아래 단추를 누르고 '허용'을 고르세요.",
+            style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.Text,
+        )
+        Button(
+            onClick = {
+                val ok = runCatching {
+                    @SuppressLint("BatteryLife")
+                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(i)
+                }.isSuccess
+                if (!ok) runCatching {
+                    ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = SubwayPalette.Amber, contentColor = Color(0xFF1F1300)),
+        ) { Text("🔋 배터리 제한 풀기", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+        Text(
+            "삼성 휴대폰은 하나 더: 설정 → 애플리케이션 → 지하철 다음역 → 배터리 → '제한 없음'.",
+            style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.SubText,
+        )
+        TextButton(onClick = {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }) { Text("앱 설정 열기", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SkyText) }
+    }
+}
+
+/** 지난번에 앱이 오류로 멈췄으면 그 내용 (복사해서 보내 주면 고치기 쉬움) */
+@Composable
+private fun CrashCard(text: String, onClear: () -> Unit) {
+    val ctx = LocalContext.current
+    SectionCard("⚠️ 전광판이 오류로 멈춘 적이 있어요", accent = SubwayPalette.Red) {
+        Text(
+            "아래 '복사'를 눌러 대화창에 붙여 보내 주시면 원인을 찾아 고칠게요.",
+            style = MaterialTheme.typography.bodyLarge, color = SubwayPalette.Text,
+        )
+        Text(
+            text.lineSequence().take(6).joinToString("\n"),
+            style = MaterialTheme.typography.bodySmall, color = SubwayPalette.SubText,
+            maxLines = 6, overflow = TextOverflow.Ellipsis,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("오류 내용", text))
+                    android.widget.Toast.makeText(ctx, "오류 내용을 복사했어요", android.widget.Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) { Text("복사", style = MaterialTheme.typography.titleMedium) }
+            TextButton(onClick = onClear, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                Text("지우기", style = MaterialTheme.typography.titleMedium, color = SubwayPalette.SubText)
             }
         }
     }

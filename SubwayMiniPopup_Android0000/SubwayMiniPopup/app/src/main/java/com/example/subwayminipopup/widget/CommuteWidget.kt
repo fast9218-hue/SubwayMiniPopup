@@ -57,15 +57,18 @@ class CommuteWidget : AppWidgetProvider() {
             val prefs = AppPrefs(context)
             val home = prefs.homeStation
             val work = prefs.workStation
-            val busWork = BusRide.fromJsonString(prefs.busCommuteWork)
-            val busHome = BusRide.fromJsonString(prefs.busCommuteHome)
+            // 내가 정한 길 > 버스 > 지하철 순
+            val busWork = com.example.subwayminipopup.ui.TripStore.commute(prefs, true)?.let { "🧭${it.name}" }
+                ?: BusRide.fromJsonString(prefs.busCommuteWork)?.let { "🚌${it.route.name} ${it.alight.name}" }
+            val busHome = com.example.subwayminipopup.ui.TripStore.commute(prefs, false)?.let { "🧭${it.name}" }
+                ?: BusRide.fromJsonString(prefs.busCommuteHome)?.let { "🚌${it.route.name} ${it.alight.name}" }
             val v = RemoteViews(context.packageName, R.layout.widget_commute)
             v.setTextViewText(
                 R.id.widget_status,
                 status ?: if ((home == null || work == null) && busWork == null && busHome == null) "누르면 앱에서 집·회사 역을 정해요" else "출근·퇴근을 누르면 바로 켜져요",
             )
-            v.setTextViewText(R.id.widget_work, "🏢 출근" + (busWork?.let { "\n🚌${it.route.name} ${it.alight.name}" } ?: work?.let { "\n$it" } ?: ""))
-            v.setTextViewText(R.id.widget_home, "🏠 퇴근" + (busHome?.let { "\n🚌${it.route.name} ${it.alight.name}" } ?: home?.let { "\n$it" } ?: ""))
+            v.setTextViewText(R.id.widget_work, "🏢 출근" + (busWork?.let { "\n$it" } ?: work?.let { "\n$it" } ?: ""))
+            v.setTextViewText(R.id.widget_home, "🏠 퇴근" + (busHome?.let { "\n$it" } ?: home?.let { "\n$it" } ?: ""))
             v.setOnClickPendingIntent(R.id.widget_work, activity(context, MainActivity.ACTION_QUICK_WORK, 11))
             v.setOnClickPendingIntent(R.id.widget_home, activity(context, MainActivity.ACTION_QUICK_HOME, 12))
             v.setOnClickPendingIntent(R.id.widget_stop, activity(context, MainActivity.ACTION_QUICK_STOP, 13))

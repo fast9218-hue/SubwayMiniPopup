@@ -43,6 +43,24 @@ class AppPrefs(context: Context) {
         get() = RouteMode.from(sp.getString("route_mode", null))
         set(v) = sp.edit().putString("route_mode", v.name).apply()
 
+    /**
+     * 목적지별로 '이 길로 고정'한 환승역 차례. null = 고정 안 함(고르는 방식대로),
+     * 빈 목록 = 갈아타지 않는 길로 고정.
+     */
+    fun routeVia(destination: String?): List<String>? {
+        if (destination.isNullOrBlank()) return null
+        val o = runCatching { org.json.JSONObject(sp.getString("route_via", "{}") ?: "{}") }.getOrNull() ?: return null
+        if (!o.has(destination)) return null
+        val v = o.optString(destination)
+        return if (v.isBlank()) emptyList() else v.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setRouteVia(destination: String, via: List<String>?) {
+        val o = runCatching { org.json.JSONObject(sp.getString("route_via", "{}") ?: "{}") }.getOrNull() ?: org.json.JSONObject()
+        if (via == null) o.remove(destination) else o.put(destination, via.joinToString(","))
+        sp.edit().putString("route_via", o.toString()).apply()
+    }
+
     /** 서울 열린데이터광장 '실시간 지하철' 인증키 (실시간 도착 정보용) */
     var arrivalApiKey: String
         get() = cleanApiKey(sp.getString("arrival_api_key", "").orEmpty())
@@ -128,6 +146,37 @@ class AppPrefs(context: Context) {
     var themeMode: Int
         get() = sp.getInt("theme_mode", THEME_DARK).coerceIn(0, 2)
         set(v) = sp.edit().putInt("theme_mode", v.coerceIn(0, 2)).apply()
+
+    /** 전광판을 켜 둔 상태인지 (직접 끄면 false). 휴대폰이 앱을 멈췄다가 다시 살릴 때 씀 */
+    var serviceWanted: Boolean
+        get() = sp.getBoolean("service_wanted", false)
+        set(v) = sp.edit().putBoolean("service_wanted", v).apply()
+
+    // ───────── 내가 정한 길 (버스·지하철 이어서) ─────────
+
+    /** 저장한 길 목록 (JSON) */
+    var myTrips: String
+        get() = sp.getString("my_trips", "[]") ?: "[]"
+        set(v) = sp.edit().putString("my_trips", v).apply()
+
+    /** 지금 안내 중인 길 (JSON). 없으면 null */
+    var activeTrip: String?
+        get() = sp.getString("active_trip", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("active_trip", v).apply()
+
+    /** 지금 몇 번째 구간인지 */
+    var activeTripLeg: Int
+        get() = sp.getInt("active_trip_leg", 0)
+        set(v) = sp.edit().putInt("active_trip_leg", v).apply()
+
+    /** 출근·퇴근으로 정한 길의 아이디 (버스·지하철 이어서) */
+    var tripCommuteWork: String?
+        get() = sp.getString("trip_commute_work", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("trip_commute_work", v).apply()
+
+    var tripCommuteHome: String?
+        get() = sp.getString("trip_commute_home", null)?.takeIf { it.isNotBlank() }
+        set(v) = sp.edit().putString("trip_commute_home", v).apply()
 
     // ───────── 버스 ─────────
 
