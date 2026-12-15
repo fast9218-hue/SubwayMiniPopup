@@ -43,12 +43,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.subwayminipopup.bus.BusApiFixed
 import com.example.subwayminipopup.data.*
 import com.example.subwayminipopup.service.SubwayOverlayService
+import com.example.subwayminipopup.ui.LineMapScreen
 
 enum class AppTab(val label: String) {
     HOME("홈·내경로"),
+    MAP("노선도"),
     PLANNER("경로·만들기"),
-    BUS("버스·정류장"),
-    SETTINGS("설정·진단")
+    BUS("버스"),
+    SETTINGS("설정")
 }
 
 data class AppPermissionStatus(
@@ -135,6 +137,8 @@ fun SubwayMiniPopupProApp(
     val pathFinder = remember(repo) { repo?.let { SubwayPathFinder(it) } }
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var openCustomBuilder by remember { mutableStateOf(false) }
+    var mapPickedOrigin by remember { mutableStateOf<String?>(null) }
+    var mapPickedDest by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(PopupSettings()) }
     var savedTrips by remember { mutableStateOf(TripStorage.load(context)) }
     var permStatus by remember { mutableStateOf(checkPermissions(context)) }
@@ -214,6 +218,7 @@ fun SubwayMiniPopupProApp(
                 AppTab.entries.forEach { tab ->
                     val icon = when (tab) {
                         AppTab.HOME -> Icons.Rounded.Home
+                        AppTab.MAP -> Icons.Rounded.Map
                         AppTab.PLANNER -> Icons.Rounded.AltRoute
                         AppTab.BUS -> Icons.Rounded.DirectionsBus
                         AppTab.SETTINGS -> Icons.Rounded.Tune
@@ -230,6 +235,20 @@ fun SubwayMiniPopupProApp(
     ) { innerPadding ->
         Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
             when (currentTab) {
+                AppTab.MAP -> LineMapScreen(
+                    repo = repo,
+                    isDark = isDark,
+                    onPickOrigin = { stName ->
+                        mapPickedOrigin = stName
+                        openCustomBuilder = false
+                        currentTab = AppTab.PLANNER
+                    },
+                    onPickDest = { stName ->
+                        mapPickedDest = stName
+                        openCustomBuilder = false
+                        currentTab = AppTab.PLANNER
+                    }
+                )
                 AppTab.HOME -> HomeTabContent(
                     repo = repo,
                     savedTrips = savedTrips,
@@ -249,6 +268,8 @@ fun SubwayMiniPopupProApp(
                 AppTab.PLANNER -> PlannerTabContent(
                     pathFinder = pathFinder,
                     initialCustomMode = openCustomBuilder,
+                    externalOrigin = mapPickedOrigin,
+                    externalDest = mapPickedDest,
                     onModeConsumed = { openCustomBuilder = false },
                     onLaunchOverlay = onLaunchOverlay,
                     onSaveTrip = { newTrip ->
@@ -470,6 +491,8 @@ fun HubLastTrainTile(name: String, time: String, modifier: Modifier = Modifier) 
 fun PlannerTabContent(
     pathFinder: SubwayPathFinder?,
     initialCustomMode: Boolean,
+    externalOrigin: String?,
+    externalDest: String?,
     onModeConsumed: () -> Unit,
     onLaunchOverlay: (MultimodalTrip) -> Unit,
     onSaveTrip: (MultimodalTrip) -> Unit,
@@ -505,7 +528,7 @@ fun PlannerTabContent(
         if (isCustomMode) {
             CustomRouteBuilderSection(pathFinder, onLaunchOverlay, onSaveTrip, onSaveCommutePair)
         } else {
-            AutoSearchSection(pathFinder, onLaunchOverlay, onSaveTrip, onSaveCommutePair)
+            AutoSearchSection(pathFinder, externalOrigin, externalDest, onLaunchOverlay, onSaveTrip, onSaveCommutePair)
         }
     }
 }
@@ -693,13 +716,19 @@ fun CustomRouteBuilderSection(
 @Composable
 fun AutoSearchSection(
     pathFinder: SubwayPathFinder?,
+    externalOrigin: String?,
+    externalDest: String?,
     onLaunchOverlay: (MultimodalTrip) -> Unit,
     onSaveTrip: (MultimodalTrip) -> Unit,
     onSaveCommutePair: (MultimodalTrip) -> Unit
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
-    var originQuery by remember { mutableStateOf("인하대후문") }
-    var destQuery by remember { mutableStateOf("제일시장") }
+    var originQuery by remember { mutableStateOf(externalOrigin ?: "인하대후문") }
+    var destQuery by remember { mutableStateOf(externalDest ?: "제일시장") }
+    LaunchedEffect(externalOrigin, externalDest) {
+        if (!externalOrigin.isNullOrBlank()) originQuery = externalOrigin
+        if (!externalDest.isNullOrBlank()) destQuery = externalDest
+    }
     var searchResult by remember { mutableStateOf<MultimodalTrip?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var savedBanner by remember { mutableStateOf<String?>(null) }

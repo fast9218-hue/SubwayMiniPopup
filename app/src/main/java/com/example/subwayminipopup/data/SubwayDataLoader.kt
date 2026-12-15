@@ -9,17 +9,19 @@ import org.json.JSONObject
 class SubwayDataRepository(
     val stations: List<StationInfo>,
     val quickExits: Map<String, Map<String, QuickExitInfo>>,
-    val lastTrains: Map<String, Map<String, String>>
+    val lastTrains: Map<String, Map<String, String>>,
+    val schematicPos: Map<String, Pair<Float, Float>>,
+    val riverPoints: List<Pair<Float, Float>>
 ) {
     val stationsByName: Map<String, List<StationInfo>> = stations.groupBy { it.name }
 
     fun getLastTrain(stationName: String, dir: String = "+"): String {
         val st = stationsByName[stationName]?.firstOrNull() ?: return "23:50"
-        return lastTrains[st.id]?.get(dir) ?: "23:50"
+        return lastTrains[st.id]?.get(dir) ?: lastTrains[st.id]?.values?.firstOrNull() ?: "23:50"
     }
 
     fun getQuickExit(stationId: String, dir: String = "+"): QuickExitInfo? {
-        return quickExits[stationId]?.get(dir)
+        return quickExits[stationId]?.get(dir) ?: quickExits[stationId]?.values?.firstOrNull()
     }
 
     companion object {
@@ -79,7 +81,30 @@ class SubwayDataRepository(
                 lastTrains[stId] = dirMap
             }
 
-            SubwayDataRepository(stations, quickExits, lastTrains)
+            val schText = context.assets.open("schematic.json").bufferedReader().use { it.readText() }
+            val schObj = JSONObject(schText)
+            val posObj = schObj.optJSONObject("pos")
+            val schematicPos = HashMap<String, Pair<Float, Float>>()
+            if (posObj != null) {
+                for (stId in posObj.keys()) {
+                    val xy = posObj.optJSONArray(stId)
+                    if (xy != null && xy.length() >= 2) {
+                        schematicPos[stId] = Pair(xy.getDouble(0).toFloat(), xy.getDouble(1).toFloat())
+                    }
+                }
+            }
+            val riverArr = schObj.optJSONArray("river")
+            val riverPoints = ArrayList<Pair<Float, Float>>()
+            if (riverArr != null) {
+                for (i in 0 until riverArr.length()) {
+                    val pt = riverArr.optJSONArray(i)
+                    if (pt != null && pt.length() >= 2) {
+                        riverPoints.add(Pair(pt.getDouble(0).toFloat(), pt.getDouble(1).toFloat()))
+                    }
+                }
+            }
+
+            SubwayDataRepository(stations, quickExits, lastTrains, schematicPos, riverPoints)
         }
     }
 }
