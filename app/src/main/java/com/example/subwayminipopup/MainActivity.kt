@@ -107,13 +107,13 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onLaunchOverlay = { trip ->
-                        SubwayOverlayService.activeTripFlow.value = trip
+                        SubwayOverlayService.activeTripFlow.value = trip.copy(activeLegIndex = 0, activeStopIndex = 0)
                         if (!Settings.canDrawOverlays(this)) {
                             startActivity(
                                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                             )
                         } else {
-                            startForegroundService(Intent(this, SubwayOverlayService::class.java))
+                            ContextCompat.startForegroundService(this, Intent(this, SubwayOverlayService::class.java))
                         }
                     }
                 )
@@ -139,7 +139,7 @@ fun SubwayMiniPopupProApp(
     var openCustomBuilder by remember { mutableStateOf(false) }
     var mapPickedOrigin by remember { mutableStateOf<String?>(null) }
     var mapPickedDest by remember { mutableStateOf<String?>(null) }
-    var settings by remember { mutableStateOf(PopupSettings()) }
+    var settings by remember { mutableStateOf(TripStorage.loadSettings(context)) }
     var savedTrips by remember { mutableStateOf(TripStorage.load(context)) }
     var permStatus by remember { mutableStateOf(checkPermissions(context)) }
 
@@ -171,6 +171,7 @@ fun SubwayMiniPopupProApp(
     }
 
     LaunchedEffect(Unit) {
+        SubwayOverlayService.settingsFlow.value = settings
         repo = SubwayDataRepository.load(context)
     }
 
@@ -300,6 +301,7 @@ fun SubwayMiniPopupProApp(
                     onOpenAppSettings = onOpenAppSettings,
                     onUpdate = {
                         settings = it
+                        TripStorage.saveSettings(context, it)
                         SubwayOverlayService.settingsFlow.value = it
                     }
                 )
