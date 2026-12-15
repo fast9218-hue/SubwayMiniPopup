@@ -31,6 +31,7 @@ sealed interface TripLeg {
     val colorHex: String
     val estimatedMinutes: Int
     val stopNames: List<String>
+    fun reversed(): TripLeg
 }
 
 data class BusLeg(
@@ -48,6 +49,11 @@ data class BusLeg(
 ) : TripLeg {
     override val label: String get() = "버스 $routeNo"
     override val stopNames: List<String> get() = stops
+    override fun reversed(): TripLeg = copy(
+        boardStopName = alightStopName,
+        alightStopName = boardStopName,
+        stops = stops.reversed()
+    )
 }
 
 data class SubwayLeg(
@@ -59,10 +65,16 @@ data class SubwayLeg(
     val quickExitDoor: String?,
     val lastTrainTime: String?,
     override val colorHex: String = "#0052A4",
-    override val estimatedMinutes: Int = 20
+    override val estimatedMinutes: Int = 20,
+    val isExpress: Boolean = false
 ) : TripLeg {
-    override val label: String get() = line
+    override val label: String get() = if (isExpress) "$line 급행" else line
     override val stopNames: List<String> get() = stations
+    override fun reversed(): TripLeg = copy(
+        fromStation = toStation,
+        toStation = fromStation,
+        stations = stations.reversed()
+    )
 }
 
 data class MultimodalTrip(
@@ -77,6 +89,16 @@ data class MultimodalTrip(
     val currentLeg: TripLeg? get() = legs.getOrNull(activeLegIndex)
     val nextLeg: TripLeg? get() = legs.getOrNull(activeLegIndex + 1)
     val totalMinutes: Int get() = legs.sumOf { it.estimatedMinutes } + ((legs.size - 1).coerceAtLeast(0) * 3)
+
+    fun reversed(): MultimodalTrip = copy(
+        id = "${id}_rev",
+        title = "$title (반대방향)",
+        originLabel = destLabel,
+        destLabel = originLabel,
+        legs = legs.reversed().map { it.reversed() },
+        activeLegIndex = 0,
+        activeStopIndex = 0
+    )
 }
 
 data class PopupSettings(

@@ -54,6 +54,70 @@ class SubwayPathFinder(private val repo: SubwayDataRepository) {
         return map
     }
 
+
+    companion object {
+        val LINE1_GYEONGIN_EXPRESS = listOf(
+            "동인천", "제물포", "주안", "동암", "부평", "송내", "부천", "역곡", "개봉", "구로", "신도림", "영등포", "노량진", "용산"
+        )
+    }
+
+    fun buildCustomSubwayLeg(fromName: String, toName: String, isExpress: Boolean): SubwayLeg? {
+        val cleanO = fromName.trim().removeSuffix("역")
+        val cleanD = toName.trim().removeSuffix("역")
+        if (cleanO.isEmpty() || cleanD.isEmpty() || cleanO == cleanD) return null
+
+        if (isExpress) {
+            val i1 = LINE1_GYEONGIN_EXPRESS.indexOf(cleanO)
+            val i2 = LINE1_GYEONGIN_EXPRESS.indexOf(cleanD)
+            if (i1 >= 0 && i2 >= 0) {
+                val stops = if (i1 <= i2) LINE1_GYEONGIN_EXPRESS.subList(i1, i2 + 1)
+                else LINE1_GYEONGIN_EXPRESS.subList(i2, i1 + 1).reversed()
+                val est = max(4, (stops.size - 1) * 3)
+                return SubwayLeg(
+                    line = "1호선",
+                    fromStation = cleanO,
+                    toStation = cleanD,
+                    stations = stops,
+                    transferDoor = "4-2",
+                    quickExitDoor = "5-1",
+                    lastTrainTime = repo.getLastTrain(cleanO, if (i1 <= i2) "+" else "-"),
+                    colorHex = "#0052A4",
+                    estimatedMinutes = est,
+                    isExpress = true
+                )
+            }
+        }
+
+        val legs = findSubwayLegs(cleanO, cleanD)
+        val first = legs.firstOrNull() ?: return SubwayLeg(
+            line = "지하철",
+            fromStation = cleanO,
+            toStation = cleanD,
+            stations = listOf(cleanO, cleanD),
+            transferDoor = "4-2",
+            quickExitDoor = "5-1",
+            lastTrainTime = "23:50",
+            colorHex = "#0052A4",
+            estimatedMinutes = 12,
+            isExpress = isExpress
+        )
+        return if (legs.size == 1) {
+            first.copy(
+                isExpress = isExpress,
+                estimatedMinutes = if (isExpress) max(3, (first.estimatedMinutes * 0.75).roundToInt()) else first.estimatedMinutes
+            )
+        } else {
+            // Combine stations if user requested a custom single segment across lines
+            val combined = legs.flatMapIndexed { idx, l -> if (idx == 0) l.stations else l.stations.drop(1) }
+            first.copy(
+                toStation = cleanD,
+                stations = combined,
+                estimatedMinutes = legs.sumOf { it.estimatedMinutes },
+                isExpress = isExpress
+            )
+        }
+    }
+
     fun searchCandidates(rawQuery: String): List<PlaceCandidate> {
         val q = rawQuery.trim()
         if (q.isEmpty()) return emptyList()
