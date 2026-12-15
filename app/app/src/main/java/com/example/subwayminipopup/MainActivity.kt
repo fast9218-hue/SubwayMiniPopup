@@ -1,11 +1,17 @@
 package com.example.subwayminipopup
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -30,15 +36,39 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.subwayminipopup.bus.BusApiFixed
 import com.example.subwayminipopup.data.*
 import com.example.subwayminipopup.service.SubwayOverlayService
+import com.example.subwayminipopup.ui.LineMapScreen
 
 enum class AppTab(val label: String) {
-    HOME("홈·출퇴근"),
-    PLANNER("통합 경로"),
-    BUS("버스·정류장"),
-    SETTINGS("설정·진단")
+    HOME("홈·내경로"),
+    MAP("노선도"),
+    PLANNER("경로·만들기"),
+    BUS("버스"),
+    SETTINGS("설정")
+}
+
+data class AppPermissionStatus(
+    val hasLocation: Boolean,
+    val hasNotification: Boolean,
+    val hasOverlay: Boolean
+) {
+    val allGranted: Boolean get() = hasLocation && hasNotification && hasOverlay
+}
+
+private fun checkPermissions(context: Context): AppPermissionStatus {
+    val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    } else true
+    val hasOverlay = Settings.canDrawOverlays(context)
+    return AppPermissionStatus(hasFine || hasCoarse, hasNotif, hasOverlay)
 }
 
 class MainActivity : ComponentActivity() {
@@ -66,14 +96,24 @@ class MainActivity : ComponentActivity() {
                 SubwayMiniPopupProApp(
                     isDark = isDark,
                     onToggleTheme = { isDark = !isDark },
+                    onOpenOverlaySettings = {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                        )
+                    },
+                    onOpenAppSettings = {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                        )
+                    },
                     onLaunchOverlay = { trip ->
-                        SubwayOverlayService.activeTripFlow.value = trip
+                        SubwayOverlayService.activeTripFlow.value = trip.copy(activeLegIndex = 0, activeStopIndex = 0)
                         if (!Settings.canDrawOverlays(this)) {
                             startActivity(
                                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                             )
                         } else {
-                            startForegroundService(Intent(this, SubwayOverlayService::class.java))
+                            ContextCompat.startForegroundService(this, Intent(this, SubwayOverlayService::class.java))
                         }
                     }
                 )
@@ -87,48 +127,57 @@ class MainActivity : ComponentActivity() {
 fun SubwayMiniPopupProApp(
     isDark: Boolean,
     onToggleTheme: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onLaunchOverlay: (MultimodalTrip) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var repo by remember { mutableStateOf<SubwayDataRepository?>(null) }
     val pathFinder = remember(repo) { repo?.let { SubwayPathFinder(it) } }
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
-    var settings by remember { mutableStateOf(PopupSettings()) }
+    var openCustomBuilder by remember { mutableStateOf(false) }
+    var mapPickedOrigin by remember { mutableStateOf<String?>(null) }
+    var mapPickedDest by remember { mutableStateOf<String?>(null) }
+    var settings by remember { mutableStateOf(TripStorage.loadSettings(context)) }
+    var savedTrips by remember { mutableStateOf(TripStorage.load(context)) }
+    var permStatus by remember { mutableStateOf(checkPermissions(context)) }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permStatus = checkPermissions(context)
+    }
+
+    fun requestLocationAndNotif() {
+        val req = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            req.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permLauncher.launch(req.toTypedArray())
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permStatus = checkPermissions(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
 
     LaunchedEffect(Unit) {
+        SubwayOverlayService.settingsFlow.value = settings
         repo = SubwayDataRepository.load(context)
     }
 
-    var workCommute by remember {
-        mutableStateOf(
-            MultimodalTrip(
-                id = "work",
-                title = "출근 경로",
-                originLabel = "인하대후문 (버스)",
-                destLabel = "역삼세무서 (버스)",
-                legs = listOf(
-                    BusLeg("511", "R511", "인천", "인하대후문", "37102", "37102", "주안역북부정류장", listOf("인하대후문", "미추홀구청", "제일시장", "주안역북부정류장"), "#10B981", 10, 3),
-                    SubwayLeg("1호선", "주안", "신도림", listOf("주안", "부평", "부천", "구로", "신도림"), "3-4", "5-1", "23:53", "#0052A4", 31),
-                    SubwayLeg("2호선", "신도림", "강남", listOf("신도림", "사당", "교대", "강남"), "6-2", "5-1", "00:46", "#00A84D", 21),
-                    BusLeg("146", "R146", "서울", "강남역·강남역사거리", "22009", "22009", "역삼세무서", listOf("강남역", "역삼세무서"), "#2563EB", 6, 4)
-                )
-            )
-        )
-    }
-
-    var homeCommute by remember {
-        mutableStateOf(
-            MultimodalTrip(
-                id = "home",
-                title = "퇴근 경로",
-                originLabel = "명학 (1호선)",
-                destLabel = "제물포 (1호선)",
-                legs = listOf(
-                    SubwayLeg("1호선(경부)", "명학", "구로", listOf("명학", "안양", "관악", "석수", "금천구청", "독산", "가산디지털단지", "구로"), "4-2", "5-1", "23:55", "#0052A4", 18),
-                    SubwayLeg("1호선", "구로", "제물포", listOf("구로", "개봉", "오류동", "온수", "역곡", "소사", "부천", "중동", "송내", "부개", "부평", "백운", "동암", "간석", "주안", "도화", "제물포"), "3-4", "4-4", "00:08", "#0052A4", 34)
-                )
-            )
-        )
+    fun persistTrips(updated: List<MultimodalTrip>) {
+        savedTrips = updated
+        TripStorage.save(context, updated)
     }
 
     Scaffold(
@@ -147,12 +196,12 @@ fun SubwayMiniPopupProApp(
                                 Text("PRO", color = Color(0xFF3B82F6), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                        Text("버스·지하철 통합 실시간 환승", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("버스·지하철 나만의 맞춤 환승 안내", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 actions = {
                     FilledTonalButton(
-                        onClick = { onLaunchOverlay(workCommute) },
+                        onClick = { savedTrips.firstOrNull()?.let { onLaunchOverlay(it) } },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -170,6 +219,7 @@ fun SubwayMiniPopupProApp(
                 AppTab.entries.forEach { tab ->
                     val icon = when (tab) {
                         AppTab.HOME -> Icons.Rounded.Home
+                        AppTab.MAP -> Icons.Rounded.Map
                         AppTab.PLANNER -> Icons.Rounded.AltRoute
                         AppTab.BUS -> Icons.Rounded.DirectionsBus
                         AppTab.SETTINGS -> Icons.Rounded.Tune
@@ -186,20 +236,75 @@ fun SubwayMiniPopupProApp(
     ) { innerPadding ->
         Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
             when (currentTab) {
-                AppTab.HOME -> HomeTabContent(repo, workCommute, homeCommute, onLaunchOverlay) { currentTab = AppTab.PLANNER }
+                AppTab.MAP -> LineMapScreen(
+                    repo = repo,
+                    isDark = isDark,
+                    onPickOrigin = { stName ->
+                        mapPickedOrigin = stName
+                        openCustomBuilder = false
+                        currentTab = AppTab.PLANNER
+                    },
+                    onPickDest = { stName ->
+                        mapPickedDest = stName
+                        openCustomBuilder = false
+                        currentTab = AppTab.PLANNER
+                    }
+                )
+                AppTab.HOME -> HomeTabContent(
+                    repo = repo,
+                    savedTrips = savedTrips,
+                    permStatus = permStatus,
+                    onRequestLocation = { requestLocationAndNotif() },
+                    onOpenOverlaySettings = onOpenOverlaySettings,
+                    onLaunchOverlay = onLaunchOverlay,
+                    onDeleteTrip = { id ->
+                        val next = savedTrips.filterNot { it.id == id }
+                        if (next.isNotEmpty()) persistTrips(next)
+                    },
+                    onOpenCustomBuilder = {
+                        openCustomBuilder = true
+                        currentTab = AppTab.PLANNER
+                    }
+                )
                 AppTab.PLANNER -> PlannerTabContent(
                     pathFinder = pathFinder,
+                    initialCustomMode = openCustomBuilder,
+                    externalOrigin = mapPickedOrigin,
+                    externalDest = mapPickedDest,
+                    onModeConsumed = { openCustomBuilder = false },
                     onLaunchOverlay = onLaunchOverlay,
-                    onSaveCommute = { isWork, trip ->
-                        if (isWork) workCommute = trip.copy(id = "work", title = "출근 경로")
-                        else homeCommute = trip.copy(id = "home", title = "퇴근 경로")
+                    onSaveTrip = { newTrip ->
+                        persistTrips(listOf(newTrip) + savedTrips.filterNot { it.id == newTrip.id })
+                    },
+                    onSaveCommutePair = { workTrip ->
+                        val work = workTrip.copy(
+                            id = "commute_work",
+                            title = "출근 (${workTrip.originLabel}→${workTrip.destLabel})"
+                        )
+                        val home = workTrip.reversed().copy(
+                            id = "commute_home",
+                            title = "퇴근 (${workTrip.destLabel}→${workTrip.originLabel})"
+                        )
+                        val others = savedTrips.filterNot {
+                            it.id == "commute_work" || it.id == "commute_home" ||
+                                it.id == "custom_jeil_myeonghak" || it.id == "custom_myeonghak_jeil"
+                        }
+                        persistTrips(listOf(work, home) + others)
                     }
                 )
                 AppTab.BUS -> BusTabContent(onLaunchOverlay)
-                AppTab.SETTINGS -> SettingsTabContent(settings) {
-                    settings = it
-                    SubwayOverlayService.settingsFlow.value = it
-                }
+                AppTab.SETTINGS -> SettingsTabContent(
+                    settings = settings,
+                    permStatus = permStatus,
+                    onRequestLocation = { requestLocationAndNotif() },
+                    onOpenOverlaySettings = onOpenOverlaySettings,
+                    onOpenAppSettings = onOpenAppSettings,
+                    onUpdate = {
+                        settings = it
+                        TripStorage.saveSettings(context, it)
+                        SubwayOverlayService.settingsFlow.value = it
+                    }
+                )
             }
         }
     }
@@ -208,16 +313,53 @@ fun SubwayMiniPopupProApp(
 @Composable
 fun HomeTabContent(
     repo: SubwayDataRepository?,
-    work: MultimodalTrip,
-    home: MultimodalTrip,
+    savedTrips: List<MultimodalTrip>,
+    permStatus: AppPermissionStatus,
+    onRequestLocation: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
     onLaunchOverlay: (MultimodalTrip) -> Unit,
-    onOpenPlanner: () -> Unit
+    onDeleteTrip: (String) -> Unit,
+    onOpenCustomBuilder: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         contentPadding = PaddingValues(vertical = 12.dp)
     ) {
+        if (!permStatus.allGranted) {
+            item {
+                ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("📍 GPS·팝업 권한을 켜주세요", fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, color = Color(0xFFF59E0B))
+                            Text(
+                                text = listOfNotNull(
+                                    if (!permStatus.hasLocation) "GPS 위치" else null,
+                                    if (!permStatus.hasNotification) "알림" else null,
+                                    if (!permStatus.hasOverlay) "다른 앱 위 팝업" else null
+                                ).joinToString(" · ") + " 허용 필요",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                if (!permStatus.hasLocation || !permStatus.hasNotification) onRequestLocation()
+                                else onOpenOverlaySettings()
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("바로 허용", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Box(
                 modifier = Modifier
@@ -227,39 +369,50 @@ fun HomeTabContent(
                     .padding(18.dp)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("✨ 버스·지하철 원스톱 연동", color = Color(0xFFDBEAFE), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    Text("출퇴근 환승, 팝업 하나로 끝", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("지하철 빠른하차 문과 연계 버스 도착시간을 실시간 동기화합니다.", color = Color(0xFFE0E7FF), fontSize = 12.sp)
+                    Text("✨ 나만의 환승 · 급행 맞춤 경로", color = Color(0xFFDBEAFE), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("내가 타는 버스·급행 그대로 안내", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("제일시장→제물포(급행)→구로→명학처럼 나만의 경유역·급행 경로를 저장해 바로 실행하세요.", color = Color(0xFFE0E7FF), fontSize = 12.sp)
                     Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { onLaunchOverlay(work) },
+                            onClick = { savedTrips.firstOrNull()?.let { onLaunchOverlay(it) } },
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF1D4ED8)),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("출근 안내 켜기", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            Text("첫 경로 안내 켜기", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
                         }
                         OutlinedButton(
-                            onClick = onOpenPlanner,
+                            onClick = onOpenCustomBuilder,
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
                         ) {
-                            Text("경로 찾기", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text("+ 나만의 경로", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
 
-        items(listOf(work, home)) { trip ->
+        items(savedTrips, key = { it.id }) { trip ->
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(trip.title, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                            Text("약 ${trip.totalMinutes}분", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(trip.title, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                            Text("약 ${trip.totalMinutes}분 · 환승 ${(trip.legs.size - 1).coerceAtLeast(0)}회", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Button(onClick = { onLaunchOverlay(trip) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-                            Text("안내 시작", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = { onLaunchOverlay(trip.reversed()) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("⇄ 반대", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = { onLaunchOverlay(trip) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text("안내 시작", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                     Text("${trip.originLabel} → ${trip.destLabel}", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
@@ -279,6 +432,16 @@ fun HomeTabContent(
                             }
                         }
                     }
+                    if (savedTrips.size > 1) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Text(
+                                text = "경로 삭제",
+                                fontSize = 11.sp,
+                                color = Color(0xFFF43F5E),
+                                modifier = Modifier.clickable { onDeleteTrip(trip.id) }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -291,7 +454,7 @@ fun HomeTabContent(
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 14.sp
                     )
-                    val hubs = listOf("주안", "신도림", "강남", "사당")
+                    val hubs = listOf("제물포", "구로", "명학", "강남")
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         hubs.take(2).forEach { name ->
                             HubLastTrainTile(name, repo?.getLastTrain(name) ?: "23:53", Modifier.weight(1f))
@@ -299,7 +462,7 @@ fun HomeTabContent(
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         hubs.drop(2).forEach { name ->
-                            HubLastTrainTile(name, repo?.getLastTrain(name) ?: "00:46", Modifier.weight(1f))
+                            HubLastTrainTile(name, repo?.getLastTrain(name) ?: "00:05", Modifier.weight(1f))
                         }
                     }
                 }
@@ -329,12 +492,245 @@ fun HubLastTrainTile(name: String, time: String, modifier: Modifier = Modifier) 
 @Composable
 fun PlannerTabContent(
     pathFinder: SubwayPathFinder?,
+    initialCustomMode: Boolean,
+    externalOrigin: String?,
+    externalDest: String?,
+    onModeConsumed: () -> Unit,
     onLaunchOverlay: (MultimodalTrip) -> Unit,
-    onSaveCommute: (Boolean, MultimodalTrip) -> Unit
+    onSaveTrip: (MultimodalTrip) -> Unit,
+    onSaveCommutePair: (MultimodalTrip) -> Unit
+) {
+    var isCustomMode by remember { mutableStateOf(initialCustomMode) }
+    LaunchedEffect(initialCustomMode) {
+        if (initialCustomMode) {
+            isCustomMode = true
+            onModeConsumed()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = !isCustomMode,
+                onClick = { isCustomMode = false },
+                label = { Text("자동 경로 검색", fontWeight = FontWeight.Bold) },
+                modifier = Modifier.weight(1f)
+            )
+            FilterChip(
+                selected = isCustomMode,
+                onClick = { isCustomMode = true },
+                label = { Text("✨ 나만의 경로 만들기", fontWeight = FontWeight.Bold) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        if (isCustomMode) {
+            CustomRouteBuilderSection(pathFinder, onLaunchOverlay, onSaveTrip, onSaveCommutePair)
+        } else {
+            AutoSearchSection(pathFinder, externalOrigin, externalDest, onLaunchOverlay, onSaveTrip, onSaveCommutePair)
+        }
+    }
+}
+
+@Composable
+fun CustomRouteBuilderSection(
+    pathFinder: SubwayPathFinder?,
+    onLaunchOverlay: (MultimodalTrip) -> Unit,
+    onSaveTrip: (MultimodalTrip) -> Unit,
+    onSaveCommutePair: (MultimodalTrip) -> Unit
+) {
+    var routeTitle by remember { mutableStateOf("내 맞춤 출근길") }
+    var legs by remember { mutableStateOf<List<TripLeg>>(emptyList()) }
+    var addBusMode by remember { mutableStateOf(true) }
+
+    var busNo by remember { mutableStateOf("511") }
+    var busBoard by remember { mutableStateOf("제일시장") }
+    var busAlight by remember { mutableStateOf("제물포역") }
+
+    var subFrom by remember { mutableStateOf("제물포") }
+    var subTo by remember { mutableStateOf("구로") }
+    var isExpress by remember { mutableStateOf(true) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 24.dp)
+    ) {
+        item {
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("1. 나만의 경로 이름", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                    OutlinedTextField(
+                        value = routeTitle,
+                        onValueChange = { routeTitle = it },
+                        label = { Text("예: 제일시장→명학 급행 출근") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                }
+            }
+        }
+
+        item {
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("2. 구간 하나씩 추가 (버스 / 지하철·급행)", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = addBusMode, onClick = { addBusMode = true }, label = { Text("🚌 버스 구간") }, modifier = Modifier.weight(1f))
+                        FilterChip(selected = !addBusMode, onClick = { addBusMode = false }, label = { Text("🚇 지하철/급행 구간") }, modifier = Modifier.weight(1f))
+                    }
+
+                    if (addBusMode) {
+                        OutlinedTextField(value = busNo, onValueChange = { busNo = it }, label = { Text("버스 번호 (예: 511, 21)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = busBoard, onValueChange = { busBoard = it }, label = { Text("타는 정류장") }, modifier = Modifier.weight(1f), singleLine = true)
+                            OutlinedTextField(value = busAlight, onValueChange = { busAlight = it }, label = { Text("내리는 정류장") }, modifier = Modifier.weight(1f), singleLine = true)
+                        }
+                        Button(
+                            onClick = {
+                                if (busNo.isNotBlank() && busBoard.isNotBlank() && busAlight.isNotBlank()) {
+                                    legs = legs + BusLeg(
+                                        routeNo = busNo.trim(),
+                                        routeId = "R${busNo.trim()}",
+                                        region = "수도권",
+                                        boardStopName = busBoard.trim(),
+                                        boardStopId = "CUSTOM_BS",
+                                        boardArsId = null,
+                                        alightStopName = busAlight.trim(),
+                                        stops = listOf(busBoard.trim(), busAlight.trim()),
+                                        colorHex = "#10B981",
+                                        estimatedMinutes = 8,
+                                        nextArrivalMinutes = 3
+                                    )
+                                    subFrom = busAlight.trim().removeSuffix("역")
+                                    addBusMode = false
+                                    feedback = "${busNo.trim()}번 버스 구간을 추가했습니다."
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("+ 이 버스 구간 추가", fontWeight = FontWeight.Bold) }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = subFrom, onValueChange = { subFrom = it }, label = { Text("출발역 (예: 제물포)") }, modifier = Modifier.weight(1f), singleLine = true)
+                            OutlinedTextField(value = subTo, onValueChange = { subTo = it }, label = { Text("도착역 (예: 구로)") }, modifier = Modifier.weight(1f), singleLine = true)
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("⚡ 급행 열차로 타기 (경인급행 등)", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Switch(checked = isExpress, onCheckedChange = { isExpress = it })
+                        }
+                        Button(
+                            onClick = {
+                                val built = pathFinder?.buildCustomSubwayLeg(subFrom, subTo, isExpress)
+                                if (built != null) {
+                                    legs = legs + built
+                                    subFrom = subTo.trim().removeSuffix("역")
+                                    subTo = ""
+                                    isExpress = false
+                                    feedback = "${built.label} (${built.fromStation}→${built.toStation}) 구간을 추가했습니다."
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("+ 이 지하철 구간 추가", fontWeight = FontWeight.Bold) }
+                    }
+
+                    if (feedback != null) {
+                        Text(feedback ?: "", color = Color(0xFF10B981), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        if (legs.isNotEmpty()) {
+            item {
+                ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("조립된 나만의 경로 (${legs.size}구간)", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                            Text("초기화", fontSize = 12.sp, color = Color(0xFFF43F5E), modifier = Modifier.clickable { legs = emptyList() })
+                        }
+                        legs.forEachIndexed { idx, leg ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Box(modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(parseColorSafe(leg.colorHex)).padding(horizontal = 8.dp, vertical = 3.dp)) {
+                                        Text(leg.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    Text("${leg.stopNames.firstOrNull() ?: ""} → ${leg.stopNames.lastOrNull() ?: ""} (${leg.estimatedMinutes}분)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Text("삭제", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.clickable { legs = legs.filterIndexed { i, _ -> i != idx } })
+                            }
+                        }
+                        HorizontalDivider()
+                        Button(
+                            onClick = {
+                                val trip = MultimodalTrip(
+                                    id = "commute_work",
+                                    title = routeTitle.ifBlank { "내 출근 경로" },
+                                    originLabel = legs.first().stopNames.firstOrNull() ?: "출발",
+                                    destLabel = legs.last().stopNames.lastOrNull() ?: "도착",
+                                    legs = legs
+                                )
+                                onSaveCommutePair(trip)
+                                feedback = "출근 경로와 반대 방향 퇴근 경로가 자동으로 함께 저장되었습니다!"
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("출근으로 저장 (퇴근 반대경로 자동 생성)", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val trip = MultimodalTrip(
+                                        id = "custom_${System.currentTimeMillis()}",
+                                        title = routeTitle.ifBlank { "나만의 경로" },
+                                        originLabel = legs.first().stopNames.firstOrNull() ?: "출발",
+                                        destLabel = legs.last().stopNames.lastOrNull() ?: "도착",
+                                        legs = legs
+                                    )
+                                    onSaveTrip(trip)
+                                    feedback = "'${trip.title}' 일반 경로로 저장되었습니다!"
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("일반 저장", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                            FilledTonalButton(
+                                onClick = {
+                                    val trip = MultimodalTrip(
+                                        id = "custom_${System.currentTimeMillis()}",
+                                        title = routeTitle.ifBlank { "나만의 경로" },
+                                        originLabel = legs.first().stopNames.firstOrNull() ?: "출발",
+                                        destLabel = legs.last().stopNames.lastOrNull() ?: "도착",
+                                        legs = legs
+                                    )
+                                    onSaveCommutePair(trip)
+                                    onLaunchOverlay(trip)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("저장 후 바로 안내", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AutoSearchSection(
+    pathFinder: SubwayPathFinder?,
+    externalOrigin: String?,
+    externalDest: String?,
+    onLaunchOverlay: (MultimodalTrip) -> Unit,
+    onSaveTrip: (MultimodalTrip) -> Unit,
+    onSaveCommutePair: (MultimodalTrip) -> Unit
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
-    var originQuery by remember { mutableStateOf("인하대후문") }
-    var destQuery by remember { mutableStateOf("제일시장") }
+    var originQuery by remember { mutableStateOf(externalOrigin ?: "인하대후문") }
+    var destQuery by remember { mutableStateOf(externalDest ?: "제일시장") }
+    LaunchedEffect(externalOrigin, externalDest) {
+        if (!externalOrigin.isNullOrBlank()) originQuery = externalOrigin
+        if (!externalDest.isNullOrBlank()) destQuery = externalDest
+    }
     var searchResult by remember { mutableStateOf<MultimodalTrip?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var savedBanner by remember { mutableStateOf<String?>(null) }
@@ -342,16 +738,10 @@ fun PlannerTabContent(
     fun runSearch() {
         keyboard?.hide()
         savedBanner = null
-        val pf = pathFinder
-        if (pf == null) {
-            statusMessage = "노선 데이터를 불러오는 중입니다..."
-            return
-        }
+        val pf = pathFinder ?: return
         val found = pf.planMultimodal(originQuery, destQuery)
         searchResult = found
-        statusMessage = if (found == null) {
-            "'${originQuery}' → '${destQuery}' 경로를 찾지 못했습니다. 아래 추천 정류장/역 이름을 선택해 보세요."
-        } else null
+        statusMessage = if (found == null) "'${originQuery}' → '${destQuery}' 경로를 찾지 못했습니다. 추천 정류장/역을 선택해 보세요." else null
     }
 
     LaunchedEffect(pathFinder) {
@@ -360,30 +750,21 @@ fun PlannerTabContent(
         }
     }
 
-    val originHints = remember(originQuery, pathFinder) {
-        pathFinder?.searchCandidates(originQuery)?.take(4).orEmpty()
-    }
-    val destHints = remember(destQuery, pathFinder) {
-        pathFinder?.searchCandidates(destQuery)?.take(4).orEmpty()
-    }
+    val originHints = remember(originQuery, pathFinder) { pathFinder?.searchCandidates(originQuery)?.take(4).orEmpty() }
+    val destHints = remember(destQuery, pathFinder) { pathFinder?.searchCandidates(destQuery)?.take(4).orEmpty() }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 24.dp)
     ) {
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("버스·지하철 통합 경로 탐색", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                        TextButton(onClick = {
-                            val t = originQuery; originQuery = destQuery; destQuery = t
-                            runSearch()
-                        }) {
-                            Text("⇄ 전환", fontWeight = FontWeight.Bold)
-                        }
+                        Text("자동 경로 탐색", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                        TextButton(onClick = { val t = originQuery; originQuery = destQuery; destQuery = t; runSearch() }) { Text("⇄ 전환", fontWeight = FontWeight.Bold) }
                     }
-
                     OutlinedTextField(
                         value = originQuery,
                         onValueChange = { originQuery = it },
@@ -395,14 +776,10 @@ fun PlannerTabContent(
                     if (originHints.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(originHints) { cand ->
-                                SuggestionChip(
-                                    onClick = { originQuery = cand.name; runSearch() },
-                                    label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) }
-                                )
+                                SuggestionChip(onClick = { originQuery = cand.name; runSearch() }, label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) })
                             }
                         }
                     }
-
                     OutlinedTextField(
                         value = destQuery,
                         onValueChange = { destQuery = it },
@@ -415,18 +792,11 @@ fun PlannerTabContent(
                     if (destHints.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(destHints) { cand ->
-                                SuggestionChip(
-                                    onClick = { destQuery = cand.name; runSearch() },
-                                    label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) }
-                                )
+                                SuggestionChip(onClick = { destQuery = cand.name; runSearch() }, label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) })
                             }
                         }
                     }
-
-                    Button(
-                        onClick = { runSearch() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    Button(onClick = { runSearch() }, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("통합 경로 검색", fontWeight = FontWeight.ExtraBold)
@@ -438,12 +808,7 @@ fun PlannerTabContent(
         if (statusMessage != null) {
             item {
                 ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = statusMessage ?: "",
-                        modifier = Modifier.padding(16.dp),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text(statusMessage ?: "", modifier = Modifier.padding(16.dp), fontSize = 13.sp)
                 }
             }
         }
@@ -456,32 +821,21 @@ fun PlannerTabContent(
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(trip.title, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "${trip.totalMinutes}분 · 환승 ${(trip.legs.size - 1).coerceAtLeast(0)}회",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 17.sp
-                                )
+                                Text("${trip.totalMinutes}분 · 환승 ${(trip.legs.size - 1).coerceAtLeast(0)}회", fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                                 Text("${trip.originLabel} → ${trip.destLabel}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Button(onClick = { onLaunchOverlay(trip) }) {
-                                Text("안내 시작", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            }
+                            Button(onClick = { onLaunchOverlay(trip) }) { Text("안내 시작", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
                         }
                         HorizontalDivider()
                         trip.legs.forEach { leg ->
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(parseColorSafe(leg.colorHex))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                ) {
+                                Box(modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(parseColorSafe(leg.colorHex)).padding(horizontal = 8.dp, vertical = 3.dp)) {
                                     Text(leg.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                                 Column {
                                     Text("${leg.stopNames.firstOrNull() ?: ""} → ${leg.stopNames.lastOrNull() ?: ""} (${leg.estimatedMinutes}분)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     val sub = when (leg) {
-                                        is SubwayLeg -> "${(leg.stations.size - 1).coerceAtLeast(1)}정거장 · 빠른환승 ${leg.transferDoor ?: "3-4"} · 빠른하차 ${leg.quickExitDoor ?: "5-1"} · 막차 ${leg.lastTrainTime ?: "23:50"}"
+                                        is SubwayLeg -> "${(leg.stations.size - 1).coerceAtLeast(1)}정거장 · 빠른환승 ${leg.transferDoor ?: "3-4"} · 빠른하차 ${leg.quickExitDoor ?: "5-1"}"
                                         is BusLeg -> "${(leg.stops.size - 1).coerceAtLeast(1)}정거장 · 도착 예정 ${leg.nextArrivalMinutes}분 후"
                                     }
                                     Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -490,18 +844,22 @@ fun PlannerTabContent(
                         }
                         HorizontalDivider()
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { onSaveCommute(true, trip); savedBanner = "출근 경로로 저장되었습니다!" },
+                            Button(
+                                onClick = {
+                                    onSaveCommutePair(trip)
+                                    savedBanner = "출근 경로와 반대 방향 퇴근 경로가 자동으로 함께 저장되었습니다!"
+                                },
                                 modifier = Modifier.weight(1f)
-                            ) { Text("출근으로 저장", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            ) { Text("출근 저장 (+퇴근 자동)", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
                             OutlinedButton(
-                                onClick = { onSaveCommute(false, trip); savedBanner = "퇴근 경로로 저장되었습니다!" },
+                                onClick = {
+                                    onSaveTrip(trip.copy(id = "saved_${System.currentTimeMillis()}", title = "${trip.originLabel} → ${trip.destLabel}"))
+                                    savedBanner = "내 경로 목록(홈 화면)에 저장되었습니다!"
+                                },
                                 modifier = Modifier.weight(1f)
-                            ) { Text("퇴근으로 저장", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            ) { Text("일반 경로 저장", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                         }
-                        if (savedBanner != null) {
-                            Text(savedBanner ?: "", color = Color(0xFF10B981), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
+                        if (savedBanner != null) Text(savedBanner ?: "", color = Color(0xFF10B981), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -520,15 +878,12 @@ fun BusTabContent(onLaunchOverlay: (MultimodalTrip) -> Unit) {
     }
     var selectedStop by remember { mutableStateOf(BusApiFixed.sampleStops.first()) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("버스 번호(511, 146) 또는 정류장 검색") },
+                label = { Text("버스 번호(511, 21) 또는 정류장 검색") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
@@ -537,11 +892,7 @@ fun BusTabContent(onLaunchOverlay: (MultimodalTrip) -> Unit) {
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(stops) { stop ->
-                    FilterChip(
-                        selected = stop.id == selectedStop.id,
-                        onClick = { selectedStop = stop },
-                        label = { Text(stop.name, fontSize = 12.sp) }
-                    )
+                    FilterChip(selected = stop.id == selectedStop.id, onClick = { selectedStop = stop }, label = { Text(stop.name, fontSize = 12.sp) })
                 }
             }
         }
@@ -584,14 +935,49 @@ fun BusTabContent(onLaunchOverlay: (MultimodalTrip) -> Unit) {
 }
 
 @Composable
-fun SettingsTabContent(settings: PopupSettings, onUpdate: (PopupSettings) -> Unit) {
+fun SettingsTabContent(
+    settings: PopupSettings,
+    permStatus: AppPermissionStatus,
+    onRequestLocation: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onUpdate: (PopupSettings) -> Unit
+) {
     var apiKey by remember { mutableStateOf("") }
     var keyDiagnosis by remember { mutableStateOf("공공데이터포털 / 서울시 일반 인증키를 입력해 자동 진단하세요.") }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("필수 권한 관리 (GPS · 알림 · 팝업)", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+
+                    PermissionRow(
+                        title = "GPS 위치 권한",
+                        subtitle = "현재 역·정류장 자동 추적에 필요",
+                        granted = permStatus.hasLocation,
+                        onGrant = onRequestLocation
+                    )
+                    PermissionRow(
+                        title = "알림 권한",
+                        subtitle = "하차·환승 전 상단 알림 표시",
+                        granted = permStatus.hasNotification,
+                        onGrant = onRequestLocation
+                    )
+                    PermissionRow(
+                        title = "다른 앱 위에 표시",
+                        subtitle = "플로팅 미니 팝업 전광판 표시",
+                        granted = permStatus.hasOverlay,
+                        onGrant = onOpenOverlaySettings
+                    )
+
+                    TextButton(onClick = onOpenAppSettings, modifier = Modifier.align(Alignment.End)) {
+                        Text("안드로이드 앱 상세 설정 열기 ›", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -611,19 +997,38 @@ fun SettingsTabContent(settings: PopupSettings, onUpdate: (PopupSettings) -> Uni
         item {
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("API 키 자동 진단 및 오류 해결 내역", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        label = { Text("일반 인증키 (인코딩·디코딩 무관)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
+                    Text("API 키 자동 진단", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                    OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("일반 인증키 (인코딩·디코딩 무관)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     Button(onClick = { keyDiagnosis = BusApiFixed.diagnoseKey(apiKey) }, modifier = Modifier.fillMaxWidth()) {
                         Text("인증키 진단", fontWeight = FontWeight.Bold)
                     }
                     Text(keyDiagnosis, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun PermissionRow(title: String, subtitle: String, granted: Boolean, onGrant: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(subtitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (granted) {
+            Text("✓ 허용됨", color = Color(0xFF10B981), fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+        } else {
+            Button(onClick = onGrant, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                Text("허용하기", fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
