@@ -135,6 +135,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             setContent {
                 val trip by activeTripFlow.collectAsState()
                 val settings by settingsFlow.collectAsState()
+                var expanded by remember { mutableStateOf(true) }
                 val leg = trip?.currentLeg
                 val stops = leg?.stopNames.orEmpty()
                 val curIdx = (trip?.activeStopIndex ?: 0).coerceIn(0, (stops.size - 1).coerceAtLeast(0))
@@ -174,14 +175,23 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
-                        Text(
-                            text = "닫기",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable { stopSelf() }
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (expanded) "접기" else "펼치기",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 11.sp,
+                                modifier = Modifier.clickable { expanded = !expanded }
+                            )
+                            Text(
+                                text = "닫기",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                modifier = Modifier.clickable { stopSelf() }
+                            )
+                        }
                     }
 
+                    if (expanded) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -236,6 +246,7 @@ class SubwayOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             is SubwayLeg -> "연계: ${next.line} (${next.fromStation}역 환승)"
                         }
                         Text(text = nextDesc, color = Color(0xFF60A5FA), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                     }
                 }
             }

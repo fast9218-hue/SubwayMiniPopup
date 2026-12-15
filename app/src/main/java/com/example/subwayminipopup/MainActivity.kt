@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -23,7 +25,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.subwayminipopup.bus.BusApiFixed
@@ -87,6 +91,7 @@ fun SubwayMiniPopupProApp(
 ) {
     val context = LocalContext.current
     var repo by remember { mutableStateOf<SubwayDataRepository?>(null) }
+    val pathFinder = remember(repo) { repo?.let { SubwayPathFinder(it) } }
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var settings by remember { mutableStateOf(PopupSettings()) }
 
@@ -94,31 +99,34 @@ fun SubwayMiniPopupProApp(
         repo = SubwayDataRepository.load(context)
     }
 
-    val workCommute = remember {
-        MultimodalTrip(
-            id = "work",
-            title = "출근 경로",
-            originLabel = "인하대후문 (버스)",
-            destLabel = "역삼세무서 (버스)",
-            legs = listOf(
-                BusLeg("511", "R511", "인천", "인하대후문", "37102", "37102", "주안역북부정류장", listOf("인하대후문", "미추홀구청", "주안역북부정류장"), "#10B981", 10, 3),
-                SubwayLeg("1호선", "주안", "신도림", listOf("주안", "부평", "부천", "구로", "신도림"), "3-4", "5-1", "23:53", "#0052A4", 31),
-                SubwayLeg("2호선", "신도림", "강남", listOf("신도림", "사당", "교대", "강남"), "6-2", "5-1", "00:46", "#00A84D", 21),
-                BusLeg("146", "R146", "서울", "강남역·강남역사거리", "22009", "22009", "역삼세무서", listOf("강남역", "역삼세무서"), "#2563EB", 6, 4)
+    var workCommute by remember {
+        mutableStateOf(
+            MultimodalTrip(
+                id = "work",
+                title = "출근 경로",
+                originLabel = "인하대후문 (버스)",
+                destLabel = "역삼세무서 (버스)",
+                legs = listOf(
+                    BusLeg("511", "R511", "인천", "인하대후문", "37102", "37102", "주안역북부정류장", listOf("인하대후문", "미추홀구청", "제일시장", "주안역북부정류장"), "#10B981", 10, 3),
+                    SubwayLeg("1호선", "주안", "신도림", listOf("주안", "부평", "부천", "구로", "신도림"), "3-4", "5-1", "23:53", "#0052A4", 31),
+                    SubwayLeg("2호선", "신도림", "강남", listOf("신도림", "사당", "교대", "강남"), "6-2", "5-1", "00:46", "#00A84D", 21),
+                    BusLeg("146", "R146", "서울", "강남역·강남역사거리", "22009", "22009", "역삼세무서", listOf("강남역", "역삼세무서"), "#2563EB", 6, 4)
+                )
             )
         )
     }
 
-    val homeCommute = remember {
-        MultimodalTrip(
-            id = "home",
-            title = "퇴근 경로",
-            originLabel = "강남역 (2호선)",
-            destLabel = "인하대후문 (버스)",
-            legs = listOf(
-                SubwayLeg("2호선", "강남", "신도림", listOf("강남", "교대", "사당", "신도림"), "6-2", "5-1", "00:46", "#00A84D", 21),
-                SubwayLeg("1호선", "신도림", "주안", listOf("신도림", "구로", "부천", "부평", "주안"), "4-2", "4-4", "00:03", "#0052A4", 31),
-                BusLeg("511", "R511", "인천", "주안역북부정류장", "37214", "37214", "인하대후문", listOf("주안역북부정류장", "미추홀구청", "인하대후문"), "#10B981", 11, 3)
+    var homeCommute by remember {
+        mutableStateOf(
+            MultimodalTrip(
+                id = "home",
+                title = "퇴근 경로",
+                originLabel = "명학 (1호선)",
+                destLabel = "제물포 (1호선)",
+                legs = listOf(
+                    SubwayLeg("1호선(경부)", "명학", "구로", listOf("명학", "안양", "관악", "석수", "금천구청", "독산", "가산디지털단지", "구로"), "4-2", "5-1", "23:55", "#0052A4", 18),
+                    SubwayLeg("1호선", "구로", "제물포", listOf("구로", "개봉", "오류동", "온수", "역곡", "소사", "부천", "중동", "송내", "부개", "부평", "백운", "동암", "간석", "주안", "도화", "제물포"), "3-4", "4-4", "00:08", "#0052A4", 34)
+                )
             )
         )
     }
@@ -179,7 +187,14 @@ fun SubwayMiniPopupProApp(
         Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
             when (currentTab) {
                 AppTab.HOME -> HomeTabContent(repo, workCommute, homeCommute, onLaunchOverlay) { currentTab = AppTab.PLANNER }
-                AppTab.PLANNER -> PlannerTabContent(repo, workCommute, onLaunchOverlay)
+                AppTab.PLANNER -> PlannerTabContent(
+                    pathFinder = pathFinder,
+                    onLaunchOverlay = onLaunchOverlay,
+                    onSaveCommute = { isWork, trip ->
+                        if (isWork) workCommute = trip.copy(id = "work", title = "출근 경로")
+                        else homeCommute = trip.copy(id = "home", title = "퇴근 경로")
+                    }
+                )
                 AppTab.BUS -> BusTabContent(onLaunchOverlay)
                 AppTab.SETTINGS -> SettingsTabContent(settings) {
                     settings = it
@@ -313,17 +328,43 @@ fun HubLastTrainTile(name: String, time: String, modifier: Modifier = Modifier) 
 
 @Composable
 fun PlannerTabContent(
-    repo: SubwayDataRepository?,
-    sampleTrip: MultimodalTrip,
-    onLaunchOverlay: (MultimodalTrip) -> Unit
+    pathFinder: SubwayPathFinder?,
+    onLaunchOverlay: (MultimodalTrip) -> Unit,
+    onSaveCommute: (Boolean, MultimodalTrip) -> Unit
 ) {
+    val keyboard = LocalSoftwareKeyboardController.current
     var originQuery by remember { mutableStateOf("인하대후문") }
-    var destQuery by remember { mutableStateOf("강남") }
+    var destQuery by remember { mutableStateOf("제일시장") }
+    var searchResult by remember { mutableStateOf<MultimodalTrip?>(null) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var savedBanner by remember { mutableStateOf<String?>(null) }
 
-    val matchingStations = remember(originQuery, destQuery, repo) {
-        val q = destQuery.trim()
-        if (q.isBlank() || repo == null) emptyList()
-        else repo.stations.filter { it.name.contains(q) }.distinctBy { it.name }.take(5)
+    fun runSearch() {
+        keyboard?.hide()
+        savedBanner = null
+        val pf = pathFinder
+        if (pf == null) {
+            statusMessage = "노선 데이터를 불러오는 중입니다..."
+            return
+        }
+        val found = pf.planMultimodal(originQuery, destQuery)
+        searchResult = found
+        statusMessage = if (found == null) {
+            "'${originQuery}' → '${destQuery}' 경로를 찾지 못했습니다. 아래 추천 정류장/역 이름을 선택해 보세요."
+        } else null
+    }
+
+    LaunchedEffect(pathFinder) {
+        if (pathFinder != null && searchResult == null) {
+            searchResult = pathFinder.planMultimodal(originQuery, destQuery)
+        }
+    }
+
+    val originHints = remember(originQuery, pathFinder) {
+        pathFinder?.searchCandidates(originQuery)?.take(4).orEmpty()
+    }
+    val destHints = remember(destQuery, pathFinder) {
+        pathFinder?.searchCandidates(destQuery)?.take(4).orEmpty()
     }
 
     LazyColumn(
@@ -335,66 +376,131 @@ fun PlannerTabContent(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("버스·지하철 통합 경로 탐색", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                        TextButton(onClick = { val t = originQuery; originQuery = destQuery; destQuery = t }) {
+                        TextButton(onClick = {
+                            val t = originQuery; originQuery = destQuery; destQuery = t
+                            runSearch()
+                        }) {
                             Text("⇄ 전환", fontWeight = FontWeight.Bold)
                         }
                     }
+
                     OutlinedTextField(
                         value = originQuery,
                         onValueChange = { originQuery = it },
                         label = { Text("출발 (정류장 또는 지하철역)") },
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
                     )
+                    if (originHints.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(originHints) { cand ->
+                                SuggestionChip(
+                                    onClick = { originQuery = cand.name; runSearch() },
+                                    label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = destQuery,
                         onValueChange = { destQuery = it },
                         label = { Text("도착 (정류장 또는 지하철역)") },
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { runSearch() })
                     )
-                    if (matchingStations.isNotEmpty()) {
+                    if (destHints.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(matchingStations) { st ->
-                                SuggestionChip(onClick = { destQuery = st.name }, label = { Text("${st.name} (${st.line})") })
+                            items(destHints) { cand ->
+                                SuggestionChip(
+                                    onClick = { destQuery = cand.name; runSearch() },
+                                    label = { Text("${if (cand.kind == "bus") "🚌 " else "🚇 "}${cand.name}", fontSize = 11.sp) }
+                                )
                             }
                         }
+                    }
+
+                    Button(
+                        onClick = { runSearch() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("통합 경로 검색", fontWeight = FontWeight.ExtraBold)
                     }
                 }
             }
         }
 
-        item {
-            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column {
-                            Text("최적 복합 환승", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            Text("${sampleTrip.totalMinutes}분 · 환승 ${sampleTrip.legs.size - 1}회 · 1,550원", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                        }
-                        Button(onClick = { onLaunchOverlay(sampleTrip) }) {
-                            Text("안내 시작", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-                    HorizontalDivider()
-                    sampleTrip.legs.forEach { leg ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(parseColorSafe(leg.colorHex))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text(leg.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        if (statusMessage != null) {
+            item {
+                ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = statusMessage ?: "",
+                        modifier = Modifier.padding(16.dp),
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        val trip = searchResult
+        if (trip != null) {
+            item {
+                ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(trip.title, color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${trip.totalMinutes}분 · 환승 ${(trip.legs.size - 1).coerceAtLeast(0)}회",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 17.sp
+                                )
+                                Text("${trip.originLabel} → ${trip.destLabel}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Column {
-                                Text("${leg.stopNames.firstOrNull() ?: ""} → ${leg.stopNames.lastOrNull() ?: ""} (${leg.estimatedMinutes}분)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                val sub = when (leg) {
-                                    is SubwayLeg -> "빠른환승 ${leg.transferDoor ?: "3-4"} · 빠른하차 ${leg.quickExitDoor ?: "5-1"} · 막차 ${leg.lastTrainTime ?: "23:50"}"
-                                    is BusLeg -> "도착 예정 ${leg.nextArrivalMinutes}분 후 · 정류장 자동 연계"
+                            Button(onClick = { onLaunchOverlay(trip) }) {
+                                Text("안내 시작", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                        HorizontalDivider()
+                        trip.legs.forEach { leg ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(parseColorSafe(leg.colorHex))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(leg.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
-                                Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Column {
+                                    Text("${leg.stopNames.firstOrNull() ?: ""} → ${leg.stopNames.lastOrNull() ?: ""} (${leg.estimatedMinutes}분)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    val sub = when (leg) {
+                                        is SubwayLeg -> "${(leg.stations.size - 1).coerceAtLeast(1)}정거장 · 빠른환승 ${leg.transferDoor ?: "3-4"} · 빠른하차 ${leg.quickExitDoor ?: "5-1"} · 막차 ${leg.lastTrainTime ?: "23:50"}"
+                                        is BusLeg -> "${(leg.stops.size - 1).coerceAtLeast(1)}정거장 · 도착 예정 ${leg.nextArrivalMinutes}분 후"
+                                    }
+                                    Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
+                        }
+                        HorizontalDivider()
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onSaveCommute(true, trip); savedBanner = "출근 경로로 저장되었습니다!" },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("출근으로 저장", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = { onSaveCommute(false, trip); savedBanner = "퇴근 경로로 저장되었습니다!" },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("퇴근으로 저장", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        }
+                        if (savedBanner != null) {
+                            Text(savedBanner ?: "", color = Color(0xFF10B981), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
