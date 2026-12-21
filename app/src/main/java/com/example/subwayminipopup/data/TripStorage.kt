@@ -11,21 +11,21 @@ object TripStorage {
     fun defaultTrips(): List<MultimodalTrip> = listOf(
         MultimodalTrip(
             id = "custom_jeil_myeonghak",
-            title = "내 출근 (제일시장→명학 급행)",
-            originLabel = "제일시장 (버스)",
+            title = "출근 (제일시장→명학 급행)",
+            originLabel = "제일시장 (버스 33)",
             destLabel = "명학역 (1호선)",
             legs = listOf(
                 BusLeg(
-                    routeNo = "511",
-                    routeId = "R511",
+                    routeNo = "33",
+                    routeId = "R33",
                     region = "인천",
                     boardStopName = "제일시장",
                     boardStopId = "BS_JEIL_MKT",
-                    boardArsId = "37095",
+                    boardArsId = "37329",
                     alightStopName = "제물포역",
-                    stops = listOf("제일시장", "제물포역"),
+                    stops = listOf("제일시장", "도화1동행정복지센터", "도화초·수봉도서관", "수봉공원·수봉문화회관입구", "제물포역"),
                     colorHex = "#10B981",
-                    estimatedMinutes = 6,
+                    estimatedMinutes = 8,
                     nextArrivalMinutes = 3
                 ),
                 SubwayLeg(
@@ -56,9 +56,9 @@ object TripStorage {
         ),
         MultimodalTrip(
             id = "custom_myeonghak_jeil",
-            title = "내 퇴근 (명학→제일시장 급행)",
+            title = "퇴근 (명학→제일시장 급행)",
             originLabel = "명학역 (1호선)",
-            destLabel = "제일시장 (버스)",
+            destLabel = "제일시장 (버스 33)",
             legs = listOf(
                 SubwayLeg(
                     line = "1호선(경부)",
@@ -85,16 +85,16 @@ object TripStorage {
                     isExpress = true
                 ),
                 BusLeg(
-                    routeNo = "511",
-                    routeId = "R511",
+                    routeNo = "33",
+                    routeId = "R33",
                     region = "인천",
                     boardStopName = "제물포역",
                     boardStopId = "BS_JEMULPO",
-                    boardArsId = "37070",
+                    boardArsId = "37496",
                     alightStopName = "제일시장",
-                    stops = listOf("제물포역", "제일시장"),
+                    stops = listOf("제물포역", "수봉공원·수봉문화회관입구", "도화초·수봉도서관", "도화IC", "제일시장"),
                     colorHex = "#10B981",
-                    estimatedMinutes = 6,
+                    estimatedMinutes = 8,
                     nextArrivalMinutes = 4
                 )
             )
@@ -216,40 +216,65 @@ object TripStorage {
     private const val KEY_FONT_SCALE = "popup_font_scale"
     private const val KEY_ALERT_STOPS = "popup_alert_stops"
     private const val KEY_TTS = "popup_tts_enabled"
+    private const val KEY_TTS_ACTION_ONLY = "popup_tts_action_only"
     private const val KEY_POS_X = "popup_pos_x"
     private const val KEY_POS_Y = "popup_pos_y"
 
-    fun loadSettings(context: Context): PopupSettings {
+    private const val KEY_LAST_CRASH = "last_crash_log"
+
+    fun loadSettings(context: Context): PopupSettings = runCatching {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return PopupSettings(
+        PopupSettings(
             opacity = sp.getFloat(KEY_OPACITY, 0.92f).coerceIn(0.65f, 0.98f),
             fontScale = sp.getFloat(KEY_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.35f),
             alertBeforeStops = sp.getInt(KEY_ALERT_STOPS, 1).coerceIn(1, 3),
-            ttsEnabled = sp.getBoolean(KEY_TTS, false)
+            ttsEnabled = sp.getBoolean(KEY_TTS, false),
+            ttsActionStopsOnly = sp.getBoolean(KEY_TTS_ACTION_ONLY, true)
         )
-    }
+    }.getOrDefault(PopupSettings())
 
     fun saveSettings(context: Context, settings: PopupSettings) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putFloat(KEY_OPACITY, settings.opacity)
-            .putFloat(KEY_FONT_SCALE, settings.fontScale)
-            .putInt(KEY_ALERT_STOPS, settings.alertBeforeStops)
-            .putBoolean(KEY_TTS, settings.ttsEnabled)
-            .apply()
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_OPACITY, settings.opacity)
+                .putFloat(KEY_FONT_SCALE, settings.fontScale)
+                .putInt(KEY_ALERT_STOPS, settings.alertBeforeStops)
+                .putBoolean(KEY_TTS, settings.ttsEnabled)
+                .putBoolean(KEY_TTS_ACTION_ONLY, settings.ttsActionStopsOnly)
+                .apply()
+        }
     }
 
-    fun loadPopupPos(context: Context): Pair<Int, Int>? {
+    fun loadPopupPos(context: Context): Pair<Int, Int>? = runCatching {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (!sp.contains(KEY_POS_X) || !sp.contains(KEY_POS_Y)) return null
-        return Pair(sp.getInt(KEY_POS_X, 28), sp.getInt(KEY_POS_Y, 140))
-    }
+        Pair(sp.getInt(KEY_POS_X, 28), sp.getInt(KEY_POS_Y, 140))
+    }.getOrNull()
 
     fun savePopupPos(context: Context, x: Int, y: Int) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_POS_X, x)
-            .putInt(KEY_POS_Y, y)
-            .apply()
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_POS_X, x)
+                .putInt(KEY_POS_Y, y)
+                .apply()
+        }
     }
+
+    fun saveLastCrash(context: Context, log: String) {
+        runCatching {
+            context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_CRASH, log.take(800))
+                .commit()
+        }
+    }
+
+    fun popLastCrash(context: Context): String? = runCatching {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val msg = sp.getString(KEY_LAST_CRASH, null)
+        if (msg != null) sp.edit().remove(KEY_LAST_CRASH).apply()
+        msg
+    }.getOrNull()
 }
